@@ -283,16 +283,11 @@ def create_external_spur_gear(model, spec: SpurGearSpec, plane_name: str = "Fron
     feature = extrude_boss(model, sketch_name, spec.face_width_mm / 1000.0)
     if feature is None:
         raise RuntimeError("齿轮齿廓拉伸失败")
-    feature_name = f"SpurGear_m{spec.module_mm:g}_z{spec.teeth}"
-    try:
-        feature.Name = feature_name
-    except Exception:
-        pass
     model.ForceRebuild3(False)
     evidence = geometry.evidence()
     evidence.update({
         "status": "review_required",
-        "feature_name": feature_name,
+        "feature_name": str(feature.Name),
         "plane_name": plane_name,
         "solidworks_profile_entity_count": profile_entity_count,
         "solidworks_flank_entity": "polyline_chord_approximation",

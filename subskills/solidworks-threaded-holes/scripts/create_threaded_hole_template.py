@@ -28,7 +28,9 @@ sys.path.insert(0, str(PARENT_SCRIPT_DIR))
 from sw_appearance import set_document_appearance  # noqa: E402
 from sw_connect import create_empty_dispatch_variant, get_com_member, mm  # noqa: E402
 from sw_export import export_to_step  # noqa: E402
-from sw_part import extrude_boss, sketch, sketch_rectangle  # noqa: E402
+from sw_hole_features import verify_circle_profile  # noqa: E402
+from sw_part import extrude_boss, sketch, sketch_circle, sketch_rectangle  # noqa: E402
+from sw_sketch_quality import fully_define_sketch  # noqa: E402
 from sw_review import run_review, save_preview  # noqa: E402
 from sw_session import SolidWorksSession  # noqa: E402
 
@@ -197,9 +199,8 @@ def hide_reference_planes(model) -> None:
     clear(model)
 
 
-def hide_visible_thread_sketch(model, params: ThreadedHoleParams) -> bool:
+def hide_visible_thread_sketch(model, name: str) -> bool:
     """@brief 隐藏可见螺旋线草图，避免透过实体显示的虚线污染标准预览。"""
-    name = f"Sketch_{params.thread_label}_Visible_Internal_Thread_Helix"
     clear(model)
     feature = model.FeatureByName(name)
     if feature is None or not bool(feature.Select2(False, 0)):
@@ -235,20 +236,37 @@ def select_plane(model, plane_name: str) -> str:
     raise RuntimeError(f"无法选择基准面: {plane_name}")
 
 
-def current_sketch_name(model, fallback: str) -> str:
-    """@brief 获取当前草图名称。"""
-    active = model.SketchManager.ActiveSketch
-    return active.Name if active else fallback
-
-
-def create_offset_plane(model, name: str, base_plane: str, offset_mm: float) -> str:
-    """@brief 从指定基准面偏移创建打孔起始参考平面。"""
-    if model.FeatureByName(name):
-        return name
-    select_plane(model, base_plane)
-    feature = assert_feature(model.FeatureManager.InsertRefPlane(8, mm(offset_mm), 0, 0, 0, 0), name)
-    feature.Name = name
+def _native_name(obj) -> str:
+    """Never guess a localized feature name or write one back to the tree."""
+    name = str(get_com_member(obj, "Name") or "")
+    if not name.strip():
+        raise RuntimeError("无法回读 SolidWorks 实际名称，停止建模")
     return name
+
+
+def _remember(feature_map, role, feature):
+    name = _native_name(feature)
+    kind = str(get_com_member(feature, "GetTypeName2") or "")
+    if not kind:
+        raise RuntimeError(f"无法回读特征类型: {name}")
+    feature_map[role] = {"name": name, "type": kind}
+    return name
+
+
+def current_sketch_name(model) -> str:
+    """@brief 获取当前草图的实际名称。"""
+    active = get_com_member(model.SketchManager, "ActiveSketch")
+    if active is None:
+        raise RuntimeError("未进入草图编辑态")
+    feature = get_com_member(active, "GetFeature", default=None)
+    return _native_name(feature if feature is not None else active)
+
+
+def create_offset_plane(model, base_plane: str, offset_mm: float) -> str:
+    """@brief 创建偏置平面，后续选择使用原生名。"""
+    select_plane(model, base_plane)
+    feature = assert_feature(model.FeatureManager.InsertRefPlane(8, mm(offset_mm), 0, 0, 0, 0), "孔起始面")
+    return _native_name(feature)
 
 
 def select_sketch(model, name: str) -> None:
@@ -352,7 +370,7 @@ def add_hole_mouth_chamfer(model, params: ThreadedHoleParams):
     feature = model.FeatureManager.InsertFeatureChamfer(
         4, 1, mm(params.mouth_chamfer_mm), math.pi / 4.0, 0, 0, 0, 0
     )
-    assert_feature(feature, "孔口倒角").Name = "Chamfer_Thread_Mouth"
+    assert_feature(feature, "孔口倒角")
     clear(model)
     return feature
 
@@ -400,9 +418,6 @@ def add_real_thread_feature(model, params: ThreadedHoleParams):
     feature = model.FeatureManager.CreateFeature(thread_data)
     if feature is None:
         raise RuntimeError("CreateFeature(ThreadFeatureData) 返回 None")
-    end_label = "Through" if params.through_hole else "Blind"
-    hand_label = "RH" if params.right_handed else "LH"
-    feature.Name = f"Thread_{params.thread_label}_Internal_{end_label}_{hand_label}"
     return assert_feature(feature, f"{params.thread_label} 真实内螺纹")
 
 
@@ -425,8 +440,6 @@ def add_cosmetic_thread_feature(model, params: ThreadedHoleParams):
     )
     if feature is None:
         raise RuntimeError("InsertCosmeticThread3 返回 None")
-    end_label = "Through" if params.through_hole else "Blind"
-    feature.Name = f"CosmeticThread_{params.thread_label}_Internal_{end_label}_{hand_note}"
     clear(model)
     return assert_feature(feature, f"{params.thread_label} 装饰螺纹")
 
@@ -449,7 +462,7 @@ def visible_helix_plan(params: ThreadedHoleParams) -> dict:
     }
 
 
-def add_visible_thread_helix(model, params: ThreadedHoleParams) -> int:
+def add_visible_thread_helix(model, params: ThreadedHoleParams, feature_map) -> int:
     """@brief 用 3D 草图短线段生成可见内螺纹螺旋线。"""
     _edge, mouth_center = locate_hole_mouth_edge(model, params, select=False)
     config = face_config(params.hole_face)
@@ -466,35 +479,35 @@ def add_visible_thread_helix(model, params: ThreadedHoleParams) -> int:
 
     sketch_mgr = model.SketchManager
     sketch_mgr.Insert3DSketch(True)
-    sketch_name = current_sketch_name(model, f"Sketch_{params.thread_label}_Visible_Thread_Helix")
-    previous = None
-    created = 0
-    for index in range(segment_count + 1):
-        angle = winding_sign * 2.0 * math.pi * turns * index / segment_count
-        axis_value = mouth_axis + inward_sign * (start_offset + z_depth * index / segment_count)
-        point = model_point_from_local(
-            params,
-            mm(params.hole_x_mm) + radius * math.cos(angle),
-            mm(params.hole_y_mm) + radius * math.sin(angle),
-            axis_value,
-        )
-        if previous is not None:
-            segment = sketch_mgr.CreateLine(
-                previous[0],
-                previous[1],
-                previous[2],
-                point[0],
-                point[1],
-                point[2],
+    try:
+        sketch_name = current_sketch_name(model)
+        previous = None
+        created = 0
+        for index in range(segment_count + 1):
+            angle = winding_sign * 2.0 * math.pi * turns * index / segment_count
+            axis_value = mouth_axis + inward_sign * (start_offset + z_depth * index / segment_count)
+            point = model_point_from_local(
+                params,
+                mm(params.hole_x_mm) + radius * math.cos(angle),
+                mm(params.hole_y_mm) + radius * math.sin(angle),
+                axis_value,
             )
-            if segment:
-                created += 1
-        previous = point
-    sketch_mgr.Insert3DSketch(True)
+            if previous is not None:
+                segment = sketch_mgr.CreateLine(
+                    previous[0],
+                    previous[1],
+                    previous[2],
+                    point[0],
+                    point[1],
+                    point[2],
+                )
+                if segment:
+                    created += 1
+            previous = point
+    finally:
+        sketch_mgr.Insert3DSketch(True)
 
-    feature = model.FeatureByName(sketch_name)
-    if feature:
-        feature.Name = f"Sketch_{params.thread_label}_Visible_Internal_Thread_Helix"
+    _remember(feature_map, "helix", model.FeatureByName(sketch_name))
     print(f"OK 可见螺纹螺旋线: {created} 段, {turns:.3f} 圈")
     return created
 
@@ -588,7 +601,7 @@ def build_params(args) -> ThreadedHoleParams:
     )
 
 
-def collect_thread_feature_evidence(model, params: ThreadedHoleParams, visible_segments: int) -> dict:
+def collect_thread_feature_evidence(model, feature_map, visible_segments: int) -> dict:
     """@brief 重建后回读特征树，不把 COM 返回对象等同于持久化成功。"""
     features = []
     guard = 0
@@ -612,15 +625,21 @@ def collect_thread_feature_evidence(model, params: ThreadedHoleParams, visible_s
             feature = get_com_member(feature, next_member)
 
     traverse(get_com_member(model, "FirstFeature"), "GetNextFeature")
-    names = [item["name"] for item in features]
-    has_real = any(name.startswith(f"Thread_{params.thread_label}_Internal_") for name in names)
-    has_cosmetic = any(name.startswith(f"CosmeticThread_{params.thread_label}_Internal_") for name in names)
-    has_visible = visible_segments > 0 and any("Visible_Internal_Thread_Helix" in name for name in names)
+    def present(role):
+        expected = feature_map.get(role)
+        return bool(expected and any(
+            item["name"] == expected["name"] and item["type"] == expected["type"] for item in features
+        ))
+
+    has_real = present("thread")
+    has_cosmetic = present("cosmetic")
+    has_visible = visible_segments > 0 and present("helix")
     representation = "real-thread" if has_real else "cosmetic-thread" if has_cosmetic else "visible-helix" if has_visible else "metadata-only"
     return {
         "representation": representation,
-        "has_tap_drill_cut": f"Cut_{params.thread_label}_Tap_Drill" in names,
-        "has_mouth_chamfer": "Chamfer_Thread_Mouth" in names,
+        "feature_map": dict(feature_map),
+        "has_tap_drill_cut": present("tap_drill"),
+        "has_mouth_chamfer": present("mouth_chamfer"),
         "has_real_thread": has_real,
         "has_cosmetic_thread": has_cosmetic,
         "has_visible_helix": has_visible,
@@ -648,30 +667,33 @@ def create_threaded_hole_block(params: ThreadedHoleParams, output_dir: Path, bas
     param_path = output_dir / f"{basename}_parameters.json"
 
     session = SolidWorksSession(visible=True)
-    try:
-        session.close(title=part_path.name)
-    except Exception:
-        pass
+    for doc in get_com_member(session.sw, "GetDocuments") or []:
+        title = str(get_com_member(doc, "GetTitle") or "").rstrip(" *").casefold()
+        if title in {part_path.name.casefold(), part_path.stem.casefold()}:
+            raise RuntimeError(f"同名文档已打开，请更换输出基名: {part_path.name}")
     model = session.new_part()
     config = face_config(params.hole_face)
 
+    feature_map = {}
     with sketch(model, config["base_plane"]) as base_sketch:
-        sketch_rectangle(model, 0, 0, mm(params.block_length_mm), mm(params.block_width_mm))
+        if sketch_rectangle(model, 0, 0, mm(params.block_length_mm), mm(params.block_width_mm)) is None:
+            raise RuntimeError("样件基体矩形创建失败")
+        base_quality = fully_define_sketch(model)
+        base_quality["sketch_name"] = current_sketch_name(model)
     base_feature = extrude_boss(model, base_sketch, mm(params.block_thickness_mm), direction=False)
-    assert_feature(base_feature, "基体").Name = "Boss_Thread_Test_Block"
+    _remember(feature_map, "base", assert_feature(base_feature, "基体"))
 
-    top_plane = create_offset_plane(model, "Plane_Hole_Start", config["base_plane"], params.block_thickness_mm)
-    clear(model)
-    model.Extension.SelectByID2(top_plane, "PLANE", 0, 0, 0, False, 0, create_empty_dispatch_variant(), 0)
-    model.SketchManager.InsertSketch(True)
-    hole_sketch = current_sketch_name(model, "Sketch_Tap_Drill_Hole")
-    model.SketchManager.CreateCircleByRadius(
-        mm(params.hole_x_mm),
-        mm(params.hole_y_mm),
-        0,
-        mm(params.tap_drill_diameter_mm / 2.0),
-    )
-    model.SketchManager.InsertSketch(True)
+    top_plane = create_offset_plane(model, config["base_plane"], params.block_thickness_mm)
+    with sketch(model, top_plane):
+        hole_sketch = current_sketch_name(model)
+        center = mm(params.hole_x_mm), mm(params.hole_y_mm)
+        diameter = mm(params.tap_drill_diameter_mm)
+        circle = sketch_circle(model, *center, diameter / 2)
+        if circle is None:
+            raise RuntimeError("攻丝底孔草图创建失败")
+        pilot_quality = fully_define_sketch(model)
+        pilot_quality["sketch_name"] = hole_sketch
+        verify_circle_profile(circle, center, diameter, pilot_quality)
     cut_feature = cut_hole_from_sketch(
         model,
         hole_sketch,
@@ -679,34 +701,41 @@ def create_threaded_hole_block(params: ThreadedHoleParams, output_dir: Path, bas
         f"{params.thread_label} 攻丝底孔 {params.tap_drill_diameter_mm}mm",
         through=params.through_hole,
     )
-    cut_feature.Name = f"Cut_{params.thread_label}_Tap_Drill"
+    _remember(feature_map, "tap_drill", cut_feature)
 
     thread_attempts = []
     try:
-        add_real_thread_feature(model, params)
-        thread_attempts.append({"method": "ThreadFeatureData", "result": "created"})
+        real = add_real_thread_feature(model, params)
     except Exception as exc:
         thread_attempts.append({"method": "ThreadFeatureData", "result": "failed", "error": str(exc)})
         print(f"WARN 真实 Thread 特征失败，尝试 Cosmetic Thread: {exc}")
         try:
-            add_cosmetic_thread_feature(model, params)
-            thread_attempts.append({"method": "CosmeticThread", "result": "created"})
+            cosmetic = add_cosmetic_thread_feature(model, params)
         except Exception as cosmetic_exc:
             thread_attempts.append({"method": "CosmeticThread", "result": "failed", "error": str(cosmetic_exc)})
             print(f"WARN Cosmetic Thread 也失败，降级为属性和可见螺旋线: {cosmetic_exc}")
 
-    model.ForceRebuild3(False)
-    preliminary_evidence = collect_thread_feature_evidence(model, params, visible_segments=0)
+        else:
+            _remember(feature_map, "cosmetic", cosmetic)
+            thread_attempts.append({"method": "CosmeticThread", "result": "created"})
+    else:
+        _remember(feature_map, "thread", real)
+        thread_attempts.append({"method": "ThreadFeatureData", "result": "created"})
+
+    if not model.ForceRebuild3(False):
+        raise RuntimeError("螺纹创建后重建失败")
+    preliminary_evidence = collect_thread_feature_evidence(model, feature_map, visible_segments=0)
     should_add_visible = params.visible_thread_mode == "always" or (
         params.visible_thread_mode == "fallback"
         and preliminary_evidence["representation"] == "metadata-only"
     )
-    visible_segments = add_visible_thread_helix(model, params) if should_add_visible else 0
-    add_hole_mouth_chamfer(model, params)
+    visible_segments = add_visible_thread_helix(model, params, feature_map) if should_add_visible else 0
+    _remember(feature_map, "mouth_chamfer", add_hole_mouth_chamfer(model, params))
 
     set_document_appearance(model, "silver")
-    model.ForceRebuild3(False)
-    thread_evidence = collect_thread_feature_evidence(model, params, visible_segments)
+    if not model.ForceRebuild3(False):
+        raise RuntimeError("孔口倒角后重建失败")
+    thread_evidence = collect_thread_feature_evidence(model, feature_map, visible_segments)
     if not thread_evidence["has_tap_drill_cut"] or not thread_evidence["has_mouth_chamfer"]:
         raise RuntimeError("重建后未找到攻丝底孔切除或孔口倒角，停止交付")
     thread_status = require_thread_representation(thread_evidence)
@@ -718,7 +747,7 @@ def create_threaded_hole_block(params: ThreadedHoleParams, output_dir: Path, bas
     if visible_segments > 0:
         thread_evidence_preview_path = output_dir / f"{basename}_thread_evidence.bmp"
         save_preview(model, thread_evidence_preview_path, "isometric")
-        if not hide_visible_thread_sketch(model, params):
+        if not hide_visible_thread_sketch(model, feature_map["helix"]["name"]):
             print("WARN 可见螺旋线草图隐藏失败，标准预览可能出现穿透实体的草图线")
 
     param_path.write_text(
@@ -729,6 +758,7 @@ def create_threaded_hole_block(params: ThreadedHoleParams, output_dir: Path, bas
                 "thread_status": thread_status,
                 "thread_attempts": thread_attempts,
                 "thread_evidence": thread_evidence,
+                "sketch_quality": {"base": base_quality, "tap_drill": pilot_quality},
                 "thread_evidence_preview": str(thread_evidence_preview_path) if thread_evidence_preview_path else None,
                 "visible_thread_helix_segments": visible_segments,
             },

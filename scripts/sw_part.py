@@ -1032,14 +1032,16 @@ def mirror_feature(model, feature_name, mirror_plane_name):
     return model.FeatureManager.InsertMirrorFeature2(False, False, False, False, 0)
 
 
-def hole_wizard(model, hole_type, standard, fastener_type, size, depth, x, y, z):
-    """
-    异型孔向导（简化版）
-    注意：完整的异型孔向导参数复杂，建议参考 API 文档调整
-    """
-    # 异型孔向导需要通过 FeatureManager.HoleWizard5 调用
-    # 具体参数取决于孔类型，此处提供框架
-    pass
+def hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
+                end_condition="through_all", depth_mm=None, thread_depth_mm=None):
+    """创建单平面原生异型孔组，请传模型空间毫米坐标，检查返回的 status。"""
+    if __package__:
+        from .sw_hole_wizard import create_hole_wizard
+    else:
+        from sw_hole_wizard import create_hole_wizard
+    return create_hole_wizard(model, hole_type=hole_type, size=size, positions_mm=positions_mm,
+                              standard=standard, end_condition=end_condition, depth_mm=depth_mm,
+                              thread_depth_mm=thread_depth_mm)
 
 
 def rib(model, sketch_name, thickness, direction=True):

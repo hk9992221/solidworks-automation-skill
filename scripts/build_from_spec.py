@@ -16,7 +16,8 @@ from typing import Any, Dict, List
 try:
     from .sw_connect import get_com_member, mm
     from .sw_part import (
-        SketchSelectionRef,
+        linear_pattern,
+        circular_pattern,
         extrude_boss,
         fillet,
         sketch_circle,
@@ -31,11 +32,14 @@ try:
     )
     from .sw_edge_select import select_edges
     from . import sw_measure
-    from .design_spec import compare_verification
+    from .design_spec import compare_verification, normalize_pattern, MAX_HOLES
+    from .sw_sketch_quality import fully_define_sketch
+    from .sw_review import collect_geometry_measurements, validate_hole_positions
 except ImportError:  # 直接以 scripts/ 为 sys.path 时
     from sw_connect import get_com_member, mm
     from sw_part import (
-        SketchSelectionRef,
+        linear_pattern,
+        circular_pattern,
         extrude_boss,
         fillet,
         sketch_circle,
@@ -50,7 +54,9 @@ except ImportError:  # 直接以 scripts/ 为 sys.path 时
     )
     from sw_edge_select import select_edges
     import sw_measure
-    from design_spec import compare_verification
+    from design_spec import compare_verification, normalize_pattern, MAX_HOLES
+    from sw_sketch_quality import fully_define_sketch
+    from sw_review import collect_geometry_measurements, validate_hole_positions
 
 
 def _safe(obj, name, *args, default=None):
@@ -77,70 +83,117 @@ def _rotate_point(x_mm, y_mm, angle_deg):
 
 
 def expand_hole_patterns(holes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    展开孔阵列定义。
-
-    支持在孔上附加 ``"pattern": {"type": "circular", "count": 6, "radius": 30,
-    "start_angle": 0}`` 或 ``{"type": "linear", "count": 4, "dx": 20, "dy": 0}``，
-    展开为独立孔定义，每个孔带可追溯的 id。
-
-    参数:
-        holes: 归一化后的孔列表。
-
-    返回:
-        展开后的孔列表（原孔若带 pattern，则替换为 count 个孔）。
-    """
-    expanded: List[Dict[str, Any]] = []
+    """计算孔位用于边界检查及 B-Rep 验收。创建时只建母孔，阵列交给原生特征。"""
+    expanded = []
     for hole in holes:
-        pattern = hole.get("pattern")
-        if not pattern:
+        if "pattern" not in hole:
             expanded.append(dict(hole))
-            continue
-
-        kind = str(pattern.get("type", "")).strip().lower()
-        try:
-            count = int(pattern.get("count", 1))
-        except (TypeError, ValueError):
-            count = 1
-        if count < 1 or count > 200:
-            count = max(1, min(count, 200))
-
-        base_position = list(hole.get("position_mm") or [0.0, 0.0, 0.0])
-        for index in range(count):
-            variant = dict(hole)
-            variant.pop("pattern", None)
-            if kind == "circular":
-                radius = float(pattern.get("radius", 0.0) or 0.0)
-                start = float(pattern.get("start_angle", 0.0) or 0.0)
-                step = 360.0 / count
-                x_mm, y_mm = _rotate_point(radius, 0.0, start + step * index)
-                variant["position_mm"] = [
-                    round(base_position[0] + x_mm, 6),
-                    round(base_position[1] + y_mm, 6),
-                    base_position[2],
-                ]
-            elif kind == "linear":
-                dx = float(pattern.get("dx", 0.0) or 0.0)
-                dy = float(pattern.get("dy", 0.0) or 0.0)
-                dz = float(pattern.get("dz", 0.0) or 0.0)
-                variant["position_mm"] = [
-                    round(base_position[0] + dx * index, 6),
-                    round(base_position[1] + dy * index, 6),
-                    round(base_position[2] + dz * index, 6),
-                ]
-            else:
-                # 未知阵列类型：保留原孔，交给调用方在 warnings 中说明。
-                expanded.append(dict(hole))
-                break
-            variant["id"] = f"{hole.get('id', 'H')}_{index + 1}"
-            expanded.append(variant)
-
+        else:
+            if hole.get("type") not in {"through", "blind"}:
+                raise ValueError("仅单特征通孔和盲孔支持原生阵列")
+            pattern = normalize_pattern(hole["pattern"], "pattern")
+            x, y, *z = hole["position_mm"]
+            count = pattern["count"]
+            for index in range(count * pattern.get("count2", 1)):
+                if pattern["type"] == "circular":
+                    angle = pattern["start_angle"] + 360.0 * index / count
+                    dx, dy = _rotate_point(pattern["radius"], 0.0, angle)
+                else:
+                    row, col = divmod(index, count)
+                    dx = col * pattern["dx"] + row * pattern.get("dx2", 0.0)
+                    dy = col * pattern["dy"] + row * pattern.get("dy2", 0.0)
+                variant = dict(hole, id=f"{hole.get('id', 'H')}_{index + 1}")
+                del variant["pattern"]
+                variant["position_mm"] = [round(x + dx, 6), round(y + dy, 6), z[0] if z else 0.0]
+                expanded.append(variant)
+        if len(expanded) > MAX_HOLES:
+            raise ValueError(f"含阵列的总孔数不得超过 {MAX_HOLES}")
     return expanded
+
+
+def _circular_axis(model, center):
+    """选取与给定 XY 中心共轴的圆柱面。可用圆柱基体或先创建的中心孔。"""
+    for body in get_com_member(model, "GetBodies2", 0, False) or []:
+        for face in get_com_member(body, "GetFaces") or []:
+            surface = get_com_member(face, "GetSurface")
+            if surface is None or not get_com_member(surface, "IsCylinder"):
+                continue
+            params = get_com_member(surface, "CylinderParams")
+            if (math.hypot(params[3], params[4]) < 1e-8
+                    and math.dist([1000 * params[0], 1000 * params[1]], center[:2]) <= 1e-5):
+                return face
+    raise ValueError("未找到与阵列圆心同轴的圆柱面。请先创建中心孔或指定现有 axis_name")
+
+
+def _build_pattern(model, hole, positions, seed_name):
+    """用实际回读名称选择母孔。COM 失败后停止，不重复切除。"""
+    pattern = normalize_pattern(hole["pattern"], "pattern")
+    seed = get_com_member(model, "FeatureByName", seed_name)
+    definition = get_com_member(seed, "GetDefinition")
+    condition = int(get_com_member(definition, "GetEndCondition", True))
+    if condition != (1 if hole["type"] == "through" else 0):
+        raise RuntimeError("母孔切除终止条件与规格不一致")
+    if hole["type"] == "blind":
+        depth_mm = float(get_com_member(definition, "GetDepth", True)) * 1000
+        if not math.isclose(depth_mm, hole["depth_mm"], abs_tol=1e-5):
+            raise RuntimeError(f"母孔深度 {depth_mm} mm 与规格不一致")
+
+    count = pattern["count"]
+    if pattern["type"] == "linear":
+        dx, dy = pattern["dx"], pattern["dy"]
+        dx2, dy2 = pattern.get("dx2", 0), pattern.get("dy2", 0)
+        feature = linear_pattern(
+            model, seed_name, dx, dy, 0, mm(math.hypot(dx, dy)), count,
+            dx2, dy2, 0, mm(math.hypot(dx2, dy2)), pattern.get("count2", 1),
+        )
+    else:
+        axis = pattern.get("axis_name") or _circular_axis(model, hole["position_mm"])
+        feature = circular_pattern(model, seed_name, axis, math.tau, count, equal_spacing=True)
+    if not feature or not model.ForceRebuild3(False):
+        raise RuntimeError("原生阵列创建或重建失败")
+    name = _feature_name(feature, None)
+    if not name:
+        raise RuntimeError("原生阵列名称无法回读")
+    return {"feature": name, "type": pattern["type"], "seed": seed_name,
+            "end_condition": condition, "count": len(positions)}
+
+
+def _verify_pattern_geometry(model, holes, base):
+    """核对所有孔轴与数量，母孔的真实终止条件另由特征定义验证。"""
+    data = collect_geometry_measurements(model)
+    if data.get("errors"):
+        raise RuntimeError(f"阵列 B-Rep 回读不完整: {data['errors']}")
+    expected = [item for item in holes if item["type"] in {"blind", "through"}]
+    candidates = [item for item in data["holes"] if abs(abs(item["axis"][2]) - 1.0) < 1e-7]
+    check = validate_hole_positions({"holes": candidates}, expected, 0.01, 0.01)
+    if check["status"] != "pass":
+        failed = [item["id"] for item in check["checks"] if not item["passed"]]
+        raise RuntimeError(f"阵列重建后孔位或孔径不符: {failed}")
+    # 当前构建器仅在零件的入射面钻孔。检查孔壁覆盖长度，防止盲孔意外穿透。
+    thickness = base.get("thickness_mm") if base.get("type") == "rect_plate" else base.get("height_mm")
+    if thickness is not None:
+        for item in expected:
+            length = item["depth_mm"] if item["type"] == "blind" else thickness
+            if not any(math.dist(c["position_mm"][:2], item["position_mm"][:2]) <= 0.01
+                       and abs(c["diameter_mm"] - item["diameter_mm"]) <= 0.01
+                       and abs(c["axial_length_mm"] - length) <= 0.01 for c in candidates):
+                raise RuntimeError(f"孔 {item['id']} 孔壁深度与规格不符")
+        if len(data["hole_groups"]) != len(holes):
+            raise RuntimeError(f"规格共 {len(holes)} 孔，重建后识别到 {len(data['hole_groups'])} 个独立孔轴")
+    return check
+
+
+def _define_base(model):
+    """在仍可编辑草图时阻断欠定义或只有参考尺寸的基体。"""
+    quality = fully_define_sketch(model)
+    if not quality or quality.get("status") != "pass":
+        raise RuntimeError(f"基础草图未通过完全定义检查: {quality}")
+    return quality
 
 
 def _create_base(model, base):
     """
-    创建基础实体，返回 (feature, plane_name, errors)。
+    创建基础实体，返回 (feature, sketch_quality, errors)。
 
     坐标系约定：板料的**左下角在原点**，板面位于 XY 平面第一象限，沿 +Z 拉伸。
     这样规格里的孔位可以直接按图纸尺寸标注（"距左边 10、距下边 15"），不必做
@@ -153,21 +206,27 @@ def _create_base(model, base):
         thickness_mm = base["thickness_mm"]
         with sketch(model, "Front Plane") as sketch_ref:
             sketch_corner_rectangle(model, 0.0, 0.0, mm(width_mm), mm(height_mm))
-        feature = extrude_boss(model, sketch_ref, mm(thickness_mm))
-        return feature, "Front Plane", []
+            quality = _define_base(model)
+        feature = extrude_boss(model, sketch_ref, mm(thickness_mm), direction=False)
+        return feature, quality, []
 
     if base_type == "cylinder":
         diameter_mm = base["diameter_mm"]
         height_mm = base["height_mm"]
         with sketch(model, "Front Plane") as sketch_ref:
             sketch_circle(model, 0.0, 0.0, mm(diameter_mm / 2.0))
-        feature = extrude_boss(model, sketch_ref, mm(height_mm))
-        return feature, "Front Plane", []
+            quality = _define_base(model)
+        feature = extrude_boss(model, sketch_ref, mm(height_mm), direction=False)
+        return feature, quality, []
 
     if base_type == "none":
-        return None, "Front Plane", []
+        return None, None, []
 
-    return None, "Front Plane", [f"不支持的 base.type={base_type!r}"]
+    return None, None, [f"不支持的 base.type={base_type!r}"]
+
+
+def _outer_diameter(hole):
+    return max(hole["diameter_mm"], hole.get("counterbore_diameter_mm", 0), hole.get("countersink_diameter_mm", 0))
 
 
 def validate_holes_inside_base(holes, base):
@@ -179,15 +238,29 @@ def validate_holes_inside_base(holes, base):
     """
     problems = []
     base = base or {}
+    thickness = base.get("thickness_mm") if base.get("type") == "rect_plate" else base.get("height_mm")
+    for index, hole in enumerate(holes):
+        point = hole["position_mm"]
+        if not all(math.isfinite(v) for v in point) or any(point[2:]):
+            problems.append(f"孔 {hole.get('id')} 仅支持 XY 面有限坐标，Z 必须为零")
+        if thickness:
+            if hole.get("type") == "blind" and hole["depth_mm"] >= thickness:
+                problems.append(f"孔 {hole.get('id')} 盲孔深度必须小于材料厚度")
+            if hole.get("type") == "counterbore" and hole["counterbore_depth_mm"] >= thickness:
+                problems.append(f"孔 {hole.get('id')} 沉孔深度必须小于材料厚度")
+        for other in holes[:index]:
+            if math.dist(point[:2], other["position_mm"][:2]) <= (_outer_diameter(hole) + _outer_diameter(other)) / 2:
+                problems.append(f"孔 {hole.get('id')} 与 {other.get('id')} 相交或相切")
+                break
     if base.get("type") == "rect_plate":
         width = base["width_mm"]
         height = base["height_mm"]
         for hole in holes:
             x_mm, y_mm = hole["position_mm"][0], hole["position_mm"][1]
-            radius = hole["diameter_mm"] / 2.0
-            if x_mm - radius < -1e-6 or y_mm - radius < -1e-6 or x_mm + radius > width + 1e-6 or y_mm + radius > height + 1e-6:
+            radius = _outer_diameter(hole) / 2.0
+            if min(x_mm, y_mm, width - x_mm, height - y_mm) <= radius:
                 problems.append(
-                    f"孔 {hole.get('id')} 位于 ({x_mm}, {y_mm})，直径 {hole['diameter_mm']}mm，"
+                    f"孔 {hole.get('id')} 位于 ({x_mm}, {y_mm})，外径 {_outer_diameter(hole)}mm，"
                     f"超出了板料范围 {width}x{height}mm（原点在左下角）。"
                 )
     elif base.get("type") == "cylinder":
@@ -196,7 +269,7 @@ def validate_holes_inside_base(holes, base):
         for hole in holes:
             x_mm, y_mm = hole["position_mm"][0], hole["position_mm"][1]
             distance = math.hypot(x_mm, y_mm)
-            if distance + hole["diameter_mm"] / 2.0 > radius_base + 1e-6:
+            if distance + _outer_diameter(hole) / 2.0 >= radius_base:
                 problems.append(
                     f"孔 {hole.get('id')} 中心距轴心 {distance:.3f}mm，超出圆柱半径 {radius_base}mm。"
                 )
@@ -206,9 +279,6 @@ def validate_holes_inside_base(holes, base):
 def _hole_center_m(hole):
     """孔中心（规格中的 mm）转 SolidWorks API 需要的米。"""
     return (mm(hole["position_mm"][0]), mm(hole["position_mm"][1]))
-
-
-_SUPPORTED_HOLE_TYPES = frozenset({"through", "blind", "counterbore", "countersink"})
 
 
 def _create_hole(model, hole):
@@ -281,82 +351,72 @@ def build_from_spec(model, spec: Dict[str, Any], apply_fillets=True, verify_geom
     warnings: List[str] = []
     errors: List[str] = []
 
-    # ---- 基础实体 ----
-    feature, plane_name, base_errors = _create_base(model, spec.get("base") or {})
-    errors.extend(base_errors)
-    if feature is None and not base_errors and (spec.get("base") or {}).get("type") != "none":
-        errors.append("基础实体创建失败：特征未生成。请检查模板是否可用。")
-    steps.append({
-        "step": "base",
-        "type": (spec.get("base") or {}).get("type"),
-        "feature": _feature_name(feature, "Base") if feature else None,
-        "ok": feature is not None or (spec.get("base") or {}).get("type") == "none",
-    })
+    base = spec.get("base") or {}
+    requested = spec.get("holes") or []
+    holes = []
+    actual_hole_count = 0
 
+    def failure():
+        return {"status": "error", "steps": steps, "warnings": warnings, "errors": errors,
+                "hole_count_requested": len(holes), "hole_count_created": actual_hole_count,
+                "verification": {"status": "skipped", "checks": []}}
+
+    # 先计算完整孔位用于预检，绝不把规则阵列改成按坐标逐个切除。
+    try:
+        holes = expand_hole_patterns(requested)
+        errors.extend(validate_holes_inside_base(holes, base))
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        errors.append(f"孔位预检失败: {exc}")
     if errors:
-        return {
-            "status": "error",
-            "steps": steps,
-            "warnings": warnings,
-            "errors": errors,
-            "verification": {"status": "skipped", "checks": []},
-        }
+        steps.append({"step": "holes", "ok": False, "reason": "孔位预检未通过，未开始建模"})
+        return failure()
 
-    if feature is not None:
-        try:
-            model.ForceRebuild3(False)
-        except Exception:
-            pass
-
-    # ---- 孔 ----
-    holes = expand_hole_patterns(spec.get("holes") or [])
-    created_holes: List[Dict[str, Any]] = []
-
-    for problem in validate_holes_inside_base(holes, spec.get("base") or {}):
-        errors.append(problem)
-
+    base_quality = None
+    try:
+        feature, base_quality, base_errors = _create_base(model, base)
+        errors.extend(base_errors)
+        if feature is None and not base_errors and base.get("type") != "none":
+            errors.append("基础实体创建失败：特征未生成。请检查模板是否可用。")
+        if feature is not None:
+            if not model.ForceRebuild3(False):
+                errors.append("基础实体重建失败")
+            if not _feature_name(feature, None):
+                errors.append("基础实体特征名无法回读")
+    except Exception as exc:
+        feature = None
+        errors.append(f"基础实体创建失败: {exc}")
+    steps.append({"step": "base", "type": base.get("type"), "sketch_quality": base_quality,
+                  "feature": _feature_name(feature, None) if feature else None, "ok": not errors})
     if errors:
-        # 孔位越界属于规格错误，继续建孔只会得到一串误导性的"特征未创建"。
-        steps.append({"step": "holes", "ok": False, "reason": "孔位越界，已跳过建孔"})
-        return {
-            "status": "error",
-            "steps": steps,
-            "warnings": warnings,
-            "errors": errors,
-            "verification": {"status": "skipped", "checks": []},
-        }
+        return failure()
 
-    for hole in holes:
-        hole_type = hole.get("type")
-        if hole_type not in _SUPPORTED_HOLE_TYPES:
-            errors.append(f"孔 {hole.get('id')}: 不支持的孔类型 {hole_type!r}")
-            continue
+    for hole in requested:
+        positions = expand_hole_patterns([hole])
+        seed = dict(positions[0], id=hole.get("id", "孔"))
+        entry = {"step": "hole", "id": seed["id"], "type": seed["type"],
+                 "position_mm": seed["position_mm"], "diameter_mm": seed["diameter_mm"],
+                 "ok": False}
+        steps.append(entry)
         try:
-            result = _create_hole(model, hole)
+            # 先确定能否选到同轴面。母孔会改变拓扑，切除后再获取一次有效引用。
+            pattern = hole.get("pattern", {})
+            if pattern.get("type") == "circular" and not pattern.get("axis_name"):
+                _circular_axis(model, hole["position_mm"])
+            result = _create_hole(model, seed)
+            names = (result or {}).get("feature_names") or ()
+            if not names or not all(isinstance(name, str) and name.strip() for name in names):
+                raise RuntimeError("未成功创建或无法回读特征名称")
+            entry.update(feature=names[0], feature_names=list(names), evidence=result)
+            if "pattern" in hole:
+                if len(names) != 1:
+                    raise RuntimeError("原生阵列需要单一母孔特征")
+                entry["pattern"] = _build_pattern(model, hole, positions, names[0])
+            else:
+                actual_hole_count += 1
+            entry["ok"] = True
         except Exception as exc:
-            errors.append(f"孔 {hole.get('id')} 创建失败: {exc}")
-            steps.append({"step": "hole", "id": hole.get("id"), "type": hole_type, "ok": False})
-            continue
-
-        # HoleFeatureEvidence.to_dict() 的键是 feature_names（元组），
-        # 没有 status 字段；特征创建成功时该元组非空。
-        feature_names = (result or {}).get("feature_names") or ()
-        ok = bool(feature_names) and not any(name is None for name in feature_names)
-        created_holes.append({"id": hole.get("id"), "type": hole_type, "result": result, "ok": ok})
-        steps.append({
-            "step": "hole",
-            "id": hole.get("id"),
-            "type": hole_type,
-            "position_mm": hole.get("position_mm"),
-            "diameter_mm": hole.get("diameter_mm"),
-            "ok": ok,
-            "feature": feature_names[0] if feature_names else None,
-        })
-        if not ok:
-            errors.append(
-                f"孔 {hole.get('id')} 未成功创建（SolidWorks 未返回特征名）。"
-                "常见原因：孔位在实体之外，或与前一个孔重叠。"
-            )
+            errors.append(f"孔 {seed['id']} 创建失败: {exc}")
+            return failure()
 
     # ---- 圆角 ----
     # 循环变量名必须是 fillet_spec：用 `fillet` 会遮蔽上面 import 的 fillet 函数，
@@ -395,7 +455,7 @@ def build_from_spec(model, spec: Dict[str, Any], apply_fillets=True, verify_geom
             try:
                 created = fillet(model, mm(radius_mm))
                 entry["ok"] = created is not None
-                entry["feature"] = _feature_name(created, f"Fillet{index + 1}")
+                entry["feature"] = _feature_name(created, None)
                 if created is None:
                     warnings.append(f"圆角 {index}: 选中了 {entry['selected_count']} 条边但特征未生成，"
                                     "通常是半径过大导致自交。")
@@ -410,15 +470,30 @@ def build_from_spec(model, spec: Dict[str, Any], apply_fillets=True, verify_geom
             fillet_results.append(entry)
             steps.append(entry)
 
+    if any("pattern" in item for item in requested):
+        # 不论是否请求其它几何测量，原生阵列都必须通过孔位和孔数复核。
+        try:
+            if not model.ForceRebuild3(False):
+                raise RuntimeError("阵列模型重建失败")
+            checks = _verify_pattern_geometry(model, holes, base)
+            steps.append({"step": "pattern_verification", "ok": True, "evidence": checks})
+            actual_hole_count = len(holes)
+        except Exception as exc:
+            errors.append(f"阵列验收失败: {exc}")
+            steps.append({"step": "pattern_verification", "ok": False})
+            return failure()
+
     # ---- 回读与验证 ----
     measurements: Dict[str, Any] = {}
     verification: Dict[str, Any] = {"status": "skipped", "checks": []}
     if verify_geometry:
         expected = spec.get("verify") or {}
         try:
-            model.ForceRebuild3(False)
-        except Exception:
-            pass
+            if not model.ForceRebuild3(False):
+                raise RuntimeError("ForceRebuild3 返回失败")
+        except Exception as exc:
+            errors.append(f"最终重建失败: {exc}")
+            return failure()
         try:
             if expected.get("envelope_mm"):
                 bounding = sw_measure.collect_exact_part_bounding_box(model)
@@ -442,20 +517,14 @@ def build_from_spec(model, spec: Dict[str, Any], apply_fillets=True, verify_geom
 
         actual = {
             "envelope_mm": bounding.get("size_mm"),
-            "hole_count": len([item for item in created_holes if item["ok"]]),
+            "hole_count": actual_hole_count,
             "mass_g": mass.get("mass_g"),
         }
         verification = compare_verification(actual, expected)
+        if verification["status"] == "warn":
+            warnings.append(f"几何验收未通过: {verification['failed']}")
         for error in measurements["errors"]:
             warnings.append(error)
-
-    # 特征数与实测孔数一致性自检：孔创建"成功"但特征未出现是静默失败，
-    # 必须靠回读数量比对才能发现。
-    actual_hole_count = len([item for item in created_holes if item["ok"]])
-    if holes and actual_hole_count < len(holes):
-        errors.append(
-            f"规格定义 {len(holes)} 个孔，实际成功创建 {actual_hole_count} 个；请核对失败的孔定义。"
-        )
 
     status = "ok"
     if errors:

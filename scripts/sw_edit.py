@@ -84,16 +84,19 @@ def feature_dimensions(model, feature, limit=200):
             name = ""
         if name:
             value_mm = None
+            state = 0
             try:
                 parameter = model.Parameter(name)
                 if parameter is not None:
                     value_mm = round(float(parameter.SystemValue) * 1000.0, 4)
+                    state = int(get_com_member(parameter, "DrivenState", default=0))
             except Exception:
                 value_mm = None
             entries.append(
                 {
                     "name": name,
                     "value_mm": value_mm,
+                    "driven_state": {1: "reference", 2: "driving"}.get(state, "unknown"),
                     "feature": str(get_com_member(feature, "Name") or ""),
                     "feature_type": _feature_type(feature),
                 }

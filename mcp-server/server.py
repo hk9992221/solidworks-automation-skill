@@ -32,7 +32,7 @@ from typing import Any, Dict, Literal, Optional
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator, model_validator
 
 
 _MCP_STDOUT = sys.stdout
@@ -191,6 +191,8 @@ def _load_automation_modules() -> None:
         "create_counterbore_hole": holes.create_counterbore_hole,
         "create_countersink_hole": holes.create_countersink_hole,
         "create_semicircular_slot": holes.create_semicircular_slot,
+        "verify_circle_profile": holes.verify_circle_profile,
+        "verify_slot_profile": holes.verify_slot_profile,
     }
     globals().update(exports)
     pythoncom = importlib.import_module("pythoncom")
@@ -629,27 +631,33 @@ class SolidWorksSketchOnPlaneInput(BaseInput):
     shape: Literal["circle", "rectangle", "corner_rectangle", "slot", "polygon"] = Field(
         default="circle", description="Profile shape to draw."
     )
-    center_x_mm: float = Field(default=0.0, description="Profile center X or first slot arc center X, mm.")
-    center_y_mm: float = Field(default=0.0, description="Profile center Y or first slot arc center Y, mm.")
+    center_x_mm: FiniteFloat = Field(default=0.0, description="Profile center X or first slot arc center X, mm.")
+    center_y_mm: FiniteFloat = Field(default=0.0, description="Profile center Y or first slot arc center Y, mm.")
     radius_mm: Optional[float] = Field(default=None, gt=0.0, le=2500.0, description="Circle or polygon radius, or slot half-width, mm.")
     width_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Rectangle width, mm.")
     height_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Rectangle height, mm.")
-    corner_x2_mm: Optional[float] = Field(default=None, description="Corner rectangle second corner X, mm.")
-    corner_y2_mm: Optional[float] = Field(default=None, description="Corner rectangle second corner Y, mm.")
-    slot_end_x_mm: Optional[float] = Field(default=None, description="Slot end X in sketch coordinates, mm.")
-    slot_end_y_mm: Optional[float] = Field(default=None, description="Slot end Y in sketch coordinates, mm.")
+    corner_x2_mm: Optional[FiniteFloat] = Field(default=None, description="Corner rectangle second corner X, mm.")
+    corner_y2_mm: Optional[FiniteFloat] = Field(default=None, description="Corner rectangle second corner Y, mm.")
+    slot_end_x_mm: Optional[FiniteFloat] = Field(default=None, description="Slot end X in sketch coordinates, mm.")
+    slot_end_y_mm: Optional[FiniteFloat] = Field(default=None, description="Slot end Y in sketch coordinates, mm.")
     sides: int = Field(default=6, ge=3, le=64, description="Polygon side count.")
-    depth_mm: float = Field(..., gt=0.0, le=5000.0, description="Extrude depth, mm.")
+    depth_mm: float = Field(..., ge=0.0, le=5000.0, description="Depth in mm. 0 is through-all for a one-sided cut only.")
     midplane: bool = Field(default=False, description="Extrude symmetrically about the sketch plane.")
     cut: bool = Field(default=False, description="Create a cut instead of a boss.")
     direction: bool = Field(default=True, description="Extrude direction flag. Set false when cutting a boss built toward -Z.")
     flip: bool = Field(default=False, description="Flip the cut direction.")
     fully_define: bool = Field(
-        default=False,
-        description="Fully define the sketch and return its driving dimension names for later in-place edits.",
+        default=True,
+        description="Require fully constrained, editable geometry before building. Disable only for an explicit draft.",
     )
-    feature_name: Optional[str] = Field(default=None, max_length=120)
+    feature_name: Optional[str] = Field(default=None, max_length=120, description="Semantic label only. The native name is preserved.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def validate_depth(self):
+        if self.depth_mm == 0 and (not self.cut or self.midplane):
+            raise ValueError("Zero depth requires cut=true and midplane=false.")
+        return self
 
 
 class SolidWorksExtrudeSketchInput(BaseInput):
@@ -726,12 +734,25 @@ class SolidWorksPatternInput(BaseInput):
     count: int = Field(default=2, ge=2, le=1000, description="Total instance count including the seed.")
     spacing_mm: float = Field(default=10.0, gt=0.0, description="Linear spacing between instances, mm.")
     direction: Literal["x", "y", "z"] = Field(default="x", description="Linear pattern direction.")
+    second_direction: Optional[Literal["x", "y", "z"]] = Field(default=None, description="Orthogonal second direction, linear only.")
+    second_spacing_mm: Optional[FiniteFloat] = Field(default=None, gt=0)
+    second_count: Optional[int] = Field(default=None, ge=2, le=1000, description="Number in the second direction, including the seed.")
     axis_name: Optional[str] = Field(
         default=None, max_length=240, description="Circular pattern axis: a reference axis name or edge."
     )
     angle_deg: float = Field(default=360.0, gt=0.0, le=360.0, description="Circular pattern total angle, degrees.")
     equal_spacing: bool = Field(default=True, description="Circular pattern equal spacing.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def validate_grid(self):
+        second = (self.second_direction, self.second_spacing_mm, self.second_count)
+        if any(v is not None for v in second):
+            if self.pattern_type != "linear" or None in second or self.second_direction == self.direction:
+                raise ValueError("A linear grid needs a distinct second_direction, second_spacing_mm and second_count.")
+            if self.count * self.second_count > 1000:
+                raise ValueError("A grid can contain at most 1000 instances including its seed.")
+        return self
 
 
 class SolidWorksMirrorInput(BaseInput):
@@ -1150,19 +1171,52 @@ class SolidWorksHoleFeatureInput(BaseInput):
     """Input for creating a constrained hole or semicircular slot on the active part."""
 
     feature_kind: HoleFeatureKind = Field(..., description="Hole or slot kind.")
-    center_x_mm: float = Field(default=0.0, description="Hole center X on the sketch plane, mm.")
-    center_y_mm: float = Field(default=0.0, description="Hole center Y on the sketch plane, mm.")
+    center_x_mm: FiniteFloat = Field(default=0.0, description="Hole center X on the sketch plane, mm.")
+    center_y_mm: FiniteFloat = Field(default=0.0, description="Hole center Y on the sketch plane, mm.")
     diameter_mm: float = Field(default=5.0, gt=0.0, le=1000.0, description="Main hole diameter, mm.")
     depth_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Blind depth, mm.")
     secondary_diameter_mm: Optional[float] = Field(default=None, gt=0.0, le=2000.0, description="Counterbore/countersink diameter, mm.")
     secondary_depth_mm: Optional[float] = Field(default=None, gt=0.0, le=5000.0, description="Counterbore depth, mm.")
     included_angle_deg: float = Field(default=90.0, ge=10.0, lt=170.0, description="Countersink included angle, degrees.")
-    slot_end_x_mm: Optional[float] = Field(default=None, description="Slot end X on the sketch plane, mm.")
-    slot_end_y_mm: Optional[float] = Field(default=None, description="Slot end Y on the sketch plane, mm.")
+    slot_end_x_mm: Optional[FiniteFloat] = Field(default=None, description="Slot end X on the sketch plane, mm.")
+    slot_end_y_mm: Optional[FiniteFloat] = Field(default=None, description="Slot end Y on the sketch plane, mm.")
     plane_name: str = Field(default="Front Plane", min_length=1, max_length=120, description="Standard sketch plane.")
     reverse_direction: bool = Field(default=False, description="Reverse the one-sided cut direction so the hole extends to the opposite side of the sketch plane; omit to keep the existing direction.")
-    feature_name: str = Field(default="MCP_孔槽", min_length=1, max_length=120, description="Feature tree name.")
+    feature_name: Optional[str] = Field(default=None, min_length=1, max_length=120, description="Semantic ID. Does not rename features by default.")
+    rename_features: bool = Field(default=False, description="Opt in to writing feature_name to the native tree.")
+    fully_define: bool = Field(default=True, description="Stop before cutting if the sketch cannot be fully defined. False is for drafts.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def validate_rename(self):
+        if self.rename_features and not self.feature_name:
+            raise ValueError("An explicit feature_name is required to rename a feature.")
+        return self
+
+
+class SolidWorksHoleWizardInput(BaseInput):
+    """Native ISO Hole Wizard, on a single planar face of a single-solid part."""
+
+    standard: Literal["ISO"] = "ISO"
+    hole_type: Literal["counterbore", "countersink", "clearance", "tapped"]
+    size: str = Field(min_length=1, max_length=100, description="Exact fastener size string from the local ISO Hole Wizard database.")
+    positions_mm: list[tuple[FiniteFloat, FiniteFloat, FiniteFloat]] = Field(
+        min_length=1, max_length=100, description="One or more model-space [x,y,z] entry points in mm on the same planar face.")
+    end_condition: Literal["through_all", "blind"] = "through_all"
+    depth_mm: Optional[FiniteFloat] = Field(default=None, gt=0, description="Blind hole depth in mm.")
+    thread_depth_mm: Optional[FiniteFloat] = Field(default=None, gt=0, description="Thread depth for blind tapped holes only.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+    @model_validator(mode="after")
+    def validate_depths(self):
+        blind = self.end_condition == "blind"
+        if blind != (self.depth_mm is not None):
+            raise ValueError("Only blind holes require depth_mm.")
+        if (blind and self.hole_type == "tapped") != (self.thread_depth_mm is not None):
+            raise ValueError("Only blind tapped holes require thread_depth_mm.")
+        if self.thread_depth_mm is not None and self.thread_depth_mm > self.depth_mm:
+            raise ValueError("Thread depth exceeds hole depth.")
+        return self
 
 
 class HoleExpectationInput(BaseInput):
@@ -1432,6 +1486,13 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
     if code:
         payload["error_code"] = str(code)
         payload["retryable"] = False
+        if str(code) == "SW_HOLE_PROFILE_REJECTED":
+            payload["diagnostics"] = exc.diagnostics
+            payload["manual_review_required"] = True
+            payload["suggestion"] = (
+                "Inspect the sketch, its driving dimensions and any existing pilot cut. "
+                "Do not automatically retry, save or disable the checks."
+            )
         if str(code) == "SW_HOLE_NOT_CREATED":
             payload["diagnostics"] = exc.diagnostics
             payload["suggestion"] = (
@@ -2274,18 +2335,21 @@ def solidworks_create_basic_part(params: SolidWorksCreateBasicPartInput) -> str:
             from scripts.sw_sketch_quality import fully_define_sketch
             sketch_quality = fully_define_sketch(model)
         feature = extrude_boss(model, sketch_name, mm(params.depth_mm))
+        if feature is None or not model.ForceRebuild3(False):
+            return {"status": "error", "feature_created": feature is not None, "rebuild_ok": False,
+                    "message": "Basic part did not build. Inspect the unsaved document before retrying.",
+                    "sketch_quality": sketch_quality, "retryable": False}
         appearance_ok = None
         if params.color:
             appearance_ok = set_document_appearance(model, params.color)
         save_ok = None
         if params.output_path:
             save_ok = save_document(model, params.output_path)
-        rebuild_ok = bool(model.ForceRebuild3(False))
         return {
             "status": "ok",
             "shape": params.shape.value,
             "sketch_quality": sketch_quality,
-            "rebuild_ok": rebuild_ok,
+            "rebuild_ok": True,
             "feature_created": feature is not None,
             "feature_name": get_com_member(feature, "Name") if feature else None,
             "appearance_ok": appearance_ok,
@@ -2470,7 +2534,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
 
         with sketch(model, params.plane_name) as sketch_ref:
             if params.shape == "circle":
-                sketch_circle(model, mm(params.center_x_mm), mm(params.center_y_mm), mm(params.radius_mm))
+                segment = sketch_circle(model, mm(params.center_x_mm), mm(params.center_y_mm), mm(params.radius_mm))
             elif params.shape == "rectangle":
                 sketch_rectangle(model, mm(params.center_x_mm), mm(params.center_y_mm),
                                  mm(params.width_mm), mm(params.height_mm))
@@ -2478,21 +2542,34 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 sketch_corner_rectangle(model, mm(params.center_x_mm), mm(params.center_y_mm),
                                         mm(params.corner_x2_mm), mm(params.corner_y2_mm))
             elif params.shape == "slot":
-                sketch_slot(model, mm(params.center_x_mm), mm(params.center_y_mm),
-                            mm(params.slot_end_x_mm), mm(params.slot_end_y_mm), mm(params.radius_mm))
+                slot = sketch_slot(model, mm(params.center_x_mm), mm(params.center_y_mm),
+                                   mm(params.slot_end_x_mm), mm(params.slot_end_y_mm), mm(params.radius_mm))
             elif params.shape == "polygon":
                 sketch_polygon(model, mm(params.center_x_mm), mm(params.center_y_mm),
                                mm(params.radius_mm or 10.0), params.sides)
-            sketch_quality = None
+            sketch_quality = {"status": "skipped"}
             if params.fully_define:
-                from scripts.sw_sketch_quality import fully_define_sketch
                 try:
                     sketch_quality = fully_define_sketch(model)
+                    if sketch_quality.get("status") != "pass":
+                        raise RuntimeError(f"Sketch validation failed: {sketch_quality}")
+                    center = (mm(params.center_x_mm), mm(params.center_y_mm))
+                    if params.shape == "circle":
+                        verify_circle_profile(segment, center, mm(2 * params.radius_mm), sketch_quality)
+                    elif params.shape == "slot":
+                        end = (mm(params.slot_end_x_mm), mm(params.slot_end_y_mm))
+                        verify_slot_profile(slot, center, end, mm(2 * params.radius_mm), sketch_quality)
                 except Exception as error:
-                    sketch_quality = {"status": "error", "error": str(error)}
+                    return {
+                        "status": "error", "error_code": "SW_SKETCH_NOT_FULLY_DEFINED",
+                        "feature_created": False, "sketch_name": str(sketch_ref),
+                        "fully_defined": False, "sketch_quality": {"status": "error", "error": str(error)},
+                        "message": str(error), "retryable": False,
+                        "suggestion": "Inspect the remaining sketch before retrying. No extrusion was attempted.",
+                    }
 
         if params.midplane and params.cut:
-            feature = extrude_cut_midplane(model, sketch_ref, mm(params.depth_mm))
+            feature = extrude_cut_midplane(model, sketch_ref, mm(params.depth_mm), direction=params.direction, flip=params.flip)
         elif params.midplane:
             feature = extrude_midplane(model, sketch_ref, mm(params.depth_mm))
         elif params.cut:
@@ -2513,8 +2590,11 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 ),
             }
 
+        rebuild_ok = bool(model.ForceRebuild3(False))
         return {
-            "status": "ok",
+            "status": ("ok" if params.fully_define else "review_required") if rebuild_ok else "error",
+            "rebuild_ok": rebuild_ok,
+            "semantic_id": params.feature_name,
             "shape": params.shape,
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
@@ -2707,11 +2787,13 @@ def solidworks_pattern(params: SolidWorksPatternInput) -> str:
     def op():
         sw, model = _active_part_required()
         if params.pattern_type == "linear":
-            direction = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}[params.direction]
+            axes = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
+            second = ()
+            if params.second_direction:
+                second = (*axes[params.second_direction], mm(params.second_spacing_mm), params.second_count)
             feature = linear_pattern(
-                model, params.feature_name,
-                direction[0], direction[1], direction[2],
-                mm(params.spacing_mm), params.count,
+                model, params.feature_name, *axes[params.direction],
+                mm(params.spacing_mm), params.count, *second,
             )
         else:
             if not params.axis_name:
@@ -2743,7 +2825,10 @@ def solidworks_pattern(params: SolidWorksPatternInput) -> str:
             "feature_name": get_com_member(feature, "Name"),
             "pattern_type": params.pattern_type,
             "count": params.count,
+            "second_count": params.second_count,
+            "requested_instances": params.count * (params.second_count or 1),
             "seed_feature": params.feature_name,
+            "rebuild_ok": bool(model.ForceRebuild3(False)),
         }
 
     return _run_locked(op, params.response_format)
@@ -2986,7 +3071,7 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
 
         saved = None
         resolved_output = None
-        if params.output_path:
+        if params.output_path and audit.get("status") in {"ok", "warn"}:
             resolved_output = str(Path(os.path.expandvars(params.output_path)).expanduser().resolve())
             saved = save_document(model, resolved_output)
 
@@ -2996,9 +3081,11 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
         audit["saved"] = saved
         audit["output_path"] = resolved_output
         audit["document"] = _model_summary(model)
-        if params.output_path and not saved:
+        if resolved_output and not saved:
             audit["errors"].append(f"模型已构建但保存失败: {resolved_output}")
             audit["status"] = "error"
+        elif params.output_path and not resolved_output:
+            audit["save_skipped"] = "Build failed. Inspect the unsaved document before retrying."
         return audit
 
     return _run_locked(op, params.response_format)
@@ -3712,6 +3799,37 @@ def solidworks_inspect_drawing(params: SolidWorksInspectDrawingInput) -> str:
 
 
 @mcp.tool(
+    name="solidworks_create_hole_wizard",
+    title="Create Native ISO Hole Wizard Holes",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_create_hole_wizard(params: SolidWorksHoleWizardInput) -> str:
+    """Pilot: create native ISO Hole Wizard (异型孔向导) counterbore, countersink, clearance or tapped holes.
+
+    Supply exact catalog size and model XYZ entry points on one planar face of a single solid.
+    Preserves the native name and checks the position sketch. No fallback to cuts, automatic retry or save.
+    """
+
+    def op():
+        from scripts.sw_hole_wizard import create_hole_wizard
+
+        sw, model = _active_part_required()
+        blocked = _host_version_blocked(sw, "native_iso_hole_wizard")
+        if blocked:
+            return blocked
+        result = create_hole_wizard(model, **params.model_dump(exclude={"response_format"}))
+        if result.get("status") != "ok":
+            result.update(retryable=False, manual_review_required=True)
+            # Preserve an explicit blocked/partial result through generic payload normalization.
+            if result.get("feature_created") is not True:
+                result["creation_confirmed"] = result.pop("feature_created", None)
+            result.setdefault("message", result.get("error") or "Check the active part and Hole Wizard settings.")
+        return {**result, "capability_level": "pilot", "document": _model_summary(model)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
     name="solidworks_create_hole_feature",
     title="Create SolidWorks Hole or Semicircular Slot",
     annotations={
@@ -3722,7 +3840,7 @@ def solidworks_inspect_drawing(params: SolidWorksInspectDrawingInput) -> str:
     },
 )
 def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
-    """Create a constrained blind/through/compound hole or semicircular slot on the active part.
+    """Create sketch-based cuts for a blind/through/compound hole or semicircular slot on the active part.
 
     Set reverse_direction=true when the material lies on the opposite side of the sketch plane
     so the one-sided cut extends into the body; omitting it keeps the existing direction.
@@ -3736,8 +3854,10 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
         center = (mm(params.center_x_mm), mm(params.center_y_mm))
         common = {
             "plane_name": params.plane_name,
-            "name": params.feature_name,
+            "name": params.feature_name or params.feature_kind.value,
             "reverse_direction": params.reverse_direction,
+            "rename_features": params.rename_features,
+            "fully_define": params.fully_define,
         }
         if params.feature_kind == HoleFeatureKind.BLIND:
             if params.depth_mm is None:
@@ -3778,8 +3898,11 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
                 depth=mm(params.depth_mm) if params.depth_mm is not None else 0.0,
                 **common,
             )
-        get_com_member(model, "ForceRebuild3", False)
-        return {"status": "ok", "feature_evidence": evidence, "document": _model_summary(model)}
+        rebuilt = bool(get_com_member(model, "ForceRebuild3", False))
+        defined = evidence.get("fully_defined") is True
+        return {"status": ("ok" if defined else "review_required") if rebuilt else "error",
+                "feature_evidence": evidence, "fully_defined": defined, "rebuild_ok": rebuilt,
+                "retryable": False, "document": _model_summary(model)}
 
     return _run_locked(op, params.response_format)
 

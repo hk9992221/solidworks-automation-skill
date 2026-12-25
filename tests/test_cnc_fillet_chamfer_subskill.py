@@ -225,7 +225,7 @@ def test_progressive_treatment_records_actual_degraded_size(monkeypatch) -> None
     class FakeFeature:
         """@brief 模拟第二次尝试创建成功的特征。"""
 
-        Name = ""
+        Name = "圆角1"
 
     class FakeFeatureManager:
         """@brief 第一次返回 None，第二次返回特征。"""
@@ -264,6 +264,7 @@ def test_progressive_treatment_records_actual_degraded_size(monkeypatch) -> None
 
     evidence = module.apply_treatment(FakeModel(), operation, params)
 
+    assert evidence["feature_name"] == "圆角1"
     assert evidence["status"] == "degraded"
     assert evidence["requested_value_mm"] == 8.0
     assert evidence["actual_value_mm"] == 6.0
@@ -286,7 +287,7 @@ def test_nonpersistent_feature_aborts_without_trying_smaller_size(monkeypatch) -
     class FakeFeature:
         """@brief 模拟可命名但无法从树中回读的特征。"""
 
-        Name = ""
+        Name = "圆角1"
 
     class FakeFeatureManager:
         """@brief 记录 API 调用次数。"""
@@ -511,3 +512,43 @@ def test_setback_distance_array_is_explicit_double_safearray() -> None:
 
     assert value.varianttype == module.pythoncom.VT_ARRAY | module.pythoncom.VT_R8
     assert tuple(value.value) == pytest.approx((0.001, 0.002, 0.003))
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_checked_profile_stops_before_cut_when_definition_fails(monkeypatch, raises):
+    """草图求解失败或返回未通过状态时均不得执行切除。"""
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    import create_cnc_mount_template as cnc
+
+    model, draw, cut = object(), Mock(), Mock()
+    solve = Mock(side_effect=RuntimeError("求解失败") if raises else None,
+                 return_value={"status": "review_required"})
+    monkeypatch.setattr(cnc, "sketch", lambda *_: nullcontext("草图3"))
+    monkeypatch.setattr(cnc, "fully_define_sketch", solve)
+    monkeypatch.setattr(cnc, "extrude_cut", cut)
+    with pytest.raises(RuntimeError, match="求解失败|草图未通过验收"):
+        cnc.checked_profile(model, "基准面1", draw, 0, remove=True)
+    draw.assert_called_once_with()
+    solve.assert_called_once_with(model)
+    cut.assert_not_called()
+
+
+def test_verify_profiles_requires_distinct_sketches_and_correct_native_owners(monkeypatch):
+    """重建后只接受归属正确的独立草图，即使各草图都显示通过。"""
+    import create_cnc_mount_template as cnc
+
+    features = {"Base": "凸台-拉伸1", "Mount": "切除-拉伸1"}
+    profiles = {"Base": "草图1", "Mount": "草图2"}
+    report = {"sketches": [
+        {"name": profiles[role], "status": "pass", "consumed_by": [name]}
+        for role, name in features.items()
+    ]}
+    monkeypatch.setattr(cnc, "inspect_model_sketches", lambda _: report)
+    assert cnc.verify_profiles(object(), features, profiles) == report
+    with pytest.raises(RuntimeError, match="草图引用重复"):
+        cnc.verify_profiles(object(), features, dict(profiles, Mount="草图1"))
+    report["sketches"][1]["consumed_by"] = ["切除-拉伸2"]
+    with pytest.raises(RuntimeError, match="Mount / 草图2"):
+        cnc.verify_profiles(object(), features, profiles)

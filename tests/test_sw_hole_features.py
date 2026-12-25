@@ -1,6 +1,7 @@
 """@brief 复杂孔槽创建封装的离线回归测试。"""
 
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,7 @@ from scripts import sw_hole_features as holes
 class FakeFeature:
     """@brief 模拟 SolidWorks Feature。"""
 
-    Name = ""
+    Name = "切除-拉伸1"
 
 
 class FakeFeatureManager:
@@ -35,6 +36,9 @@ class FakeModel:
     def __init__(self):
         self.FeatureManager = FakeFeatureManager()
 
+    def SketchAddConstraints(self, kind):
+        self.constraint = kind
+
     def ClearSelection2(self, clear_all):
         return clear_all
 
@@ -50,16 +54,26 @@ def fake_ops(monkeypatch):
 
     def fake_circle(model, x, y, radius):
         calls["circles"].append((x, y, radius))
-        return object()
+        return SimpleNamespace(GetCenterPoint2=lambda: SimpleNamespace(X=x, Y=y), GetRadius=lambda: radius)
 
     def fake_slot(model, x1, y1, x2, y2, radius):
         calls["slots"].append((x1, y1, x2, y2, radius))
-        return [object()]
+        return SimpleNamespace(Width=radius * 2, GetSlotPoints=lambda: [
+            SimpleNamespace(X=x1, Y=y1), SimpleNamespace(X=x2, Y=y2)])
 
     def fake_cut(model, sketch_name, depth, **kwargs):
         calls["cuts"].append((sketch_name, depth, kwargs))
-        return FakeFeature()
+        feature = FakeFeature()
+        feature.Name = f"切除-拉伸{len(calls['cuts'])}"
+        return feature
 
+    def fake_define(model):
+        concentric = getattr(model, "constraint", None) == "sgCONCENTRIC"
+        types = {f"D{n}@Sketch1": kind for n, kind in enumerate([15] if concentric else [15, 1, 1], 1)}
+        return {"status": "pass", "driving_dimensions": list(types),
+                "dimension_relation_types": types, "relation_types": [15, 10] if concentric else [15, 1]}
+
+    monkeypatch.setattr(holes, "fully_define_sketch", fake_define)
     monkeypatch.setattr(holes, "sketch", fake_sketch)
     monkeypatch.setattr(holes, "sketch_circle", fake_circle)
     monkeypatch.setattr(holes, "sketch_slot", fake_slot)
@@ -77,6 +91,8 @@ def test_counterbore_creates_through_and_recess_cuts(fake_ops) -> None:
     assert evidence["feature_kind"] == "counterbore"
     assert evidence["counterbore_diameter_mm"] == 12.0
     assert evidence["counterbore_depth_mm"] == 4.0
+    assert evidence["fully_defined"] is True
+    assert [step["concentric_to_pilot"] for step in evidence["sketch_quality"]] == [False, True]
 
 
 def test_countersink_computes_depth_from_included_angle(fake_ops) -> None:
@@ -142,7 +158,8 @@ def test_hole_pattern_preserves_explicit_positions(fake_ops) -> None:
     )
 
     assert [item["center_mm"] for item in evidence] == [[10.0, 20.0], [30.0, 40.0]]
-    assert [item["feature_names"][0] for item in evidence] == ["定位盲孔_1", "定位盲孔_2"]
+    assert [item["feature_names"][0] for item in evidence] == ["切除-拉伸1", "切除-拉伸2"]
+    assert [item["semantic_id"] for item in evidence] == ["定位盲孔_1", "定位盲孔_2"]
 
 
 @pytest.mark.parametrize(
@@ -189,3 +206,97 @@ def test_failed_cut_can_report_selection_editing_and_body_state(fake_ops, monkey
     assert error.value.diagnostics["selection_count"] == 0
     assert error.value.diagnostics["editing_sketch"] is False
     assert error.value.diagnostics["solid_body_count"] == 1
+
+
+def test_native_name_is_read_only_unless_explicitly_requested(fake_ops, monkeypatch):
+    class ReadOnly:
+        @property
+        def Name(self):
+            return "Cut-Extrude7"
+
+    monkeypatch.setattr(holes, "extrude_cut", lambda *args, **kwargs: ReadOnly())
+    result = holes.create_through_hole(FakeModel(), (0.01, 0.02), .006, name="孔组1")
+    assert result["feature_names"] == ("Cut-Extrude7",)
+    assert result["semantic_id"] == "孔组1"
+    assert result["fully_defined"] is True
+    assert result["sketch_quality"][0]["solved_diameter_m"] == pytest.approx(.006)
+
+
+def test_explicit_rename_and_explicit_unconstrained_mode(fake_ops, monkeypatch):
+    monkeypatch.setattr(holes, "fully_define_sketch", lambda _: pytest.fail("unexpected autodefine"))
+    result = holes.create_through_hole(FakeModel(), (0, 0), .006, name="孔组1",
+                                       rename_features=True, fully_define=False)
+    assert result["feature_names"] == ("孔组1",)
+    assert result["fully_defined"] is False
+    assert result["sketch_quality"][0]["status"] == "skipped"
+
+
+@pytest.mark.parametrize("use_slot", [True, False])
+def test_definition_failure_blocks_before_cut(fake_ops, monkeypatch, use_slot):
+    monkeypatch.setattr(holes, "fully_define_sketch", lambda _: {"status": "review_required"})
+    with pytest.raises(RuntimeError, match="停止切除"):
+        if use_slot:
+            holes.create_semicircular_slot(FakeModel(), (0, 0), (.03, 0), .006)
+        else:
+            holes.create_blind_hole(FakeModel(), (0, 0), .006, .012)
+    assert not fake_ops["cuts"]
+
+
+def test_snap_or_solver_drift_blocks_cut(fake_ops, monkeypatch):
+    arc = SimpleNamespace(GetCenterPoint2=lambda: SimpleNamespace(X=.02, Y=0), GetRadius=lambda: .003)
+    monkeypatch.setattr(holes, "sketch_circle", lambda *args: arc)
+    with pytest.raises(RuntimeError, match="孔位或孔径偏移"):
+        holes.create_through_hole(FakeModel(), (.0201, 0), .006)
+    assert not fake_ops["cuts"]
+
+
+def test_sketch_segment_curve_can_supply_solved_geometry(fake_ops, monkeypatch):
+    curve = SimpleNamespace(CircleParams=(.02, .03, 0, 0, 0, 1, .003))
+    monkeypatch.setattr(holes, "sketch_circle", lambda *args: SimpleNamespace(GetCurve=lambda: curve))
+    result = holes.create_through_hole(FakeModel(), (.02, .03), .006)
+    assert result["sketch_quality"][0]["solved_center_m"] == (.02, .03)
+
+
+def test_reference_only_size_blocks_cut(fake_ops, monkeypatch):
+    monkeypatch.setattr(holes, "fully_define_sketch", lambda _: {
+        "status": "pass", "driving_dimensions": ["D1"], "dimension_relation_types": {"D1": 1, "D2": 15}})
+    with pytest.raises(RuntimeError, match="驱动尺寸"):
+        holes.create_through_hole(FakeModel(), (0, 0), .006)
+    assert not fake_ops["cuts"]
+
+
+def test_missing_concentric_relation_blocks_second_cut(fake_ops, monkeypatch):
+    monkeypatch.setattr(FakeModel, "SketchAddConstraints", lambda model, kind: None)
+    with pytest.raises(RuntimeError, match="同心关系"):
+        holes.create_counterbore_hole(FakeModel(), (0, 0), .006, .012, .004)
+    assert len(fake_ops["cuts"]) == 1
+
+
+def test_missing_native_name_does_not_return_a_business_id(fake_ops, monkeypatch):
+    monkeypatch.setattr(holes, "extrude_cut", lambda *args, **kwargs: SimpleNamespace(Name=""))
+    with pytest.raises(RuntimeError, match="名称回读失败"):
+        holes.create_through_hole(FakeModel(), (0, 0), .006, name="孔组1")
+
+
+@pytest.mark.parametrize("center,n", [((0, 0), 0), ((.03, 0), 1), ((0, -.02), 1), ((.03, -.02), 2)])
+def test_circle_requires_only_independent_offsets(fake_ops, monkeypatch, center, n):
+    types = {"Diameter": 15, **{f"offset{i}": 1 for i in range(n)}}
+    monkeypatch.setattr(holes, "fully_define_sketch", lambda _: {
+        "status": "pass", "driving_dimensions": list(types), "dimension_relation_types": types})
+    evidence = holes.create_through_hole(FakeModel(), center, .006)
+    assert len(evidence["sketch_quality"][0]["position_dimensions"]) == n
+    if n:
+        types.pop(f"offset{n - 1}")
+        with pytest.raises(RuntimeError, match="孔位驱动尺寸不足"):
+            holes.create_through_hole(FakeModel(), center, .006)
+    assert len(fake_ops["cuts"]) == 1
+
+
+@pytest.mark.parametrize("width,end_x", [(.008, .03), (.006, .031)])
+def test_slot_solver_drift_blocks_cut(fake_ops, monkeypatch, width, end_x):
+    slot = SimpleNamespace(Width=width, GetSlotPoints=lambda: [
+        SimpleNamespace(X=0, Y=0), SimpleNamespace(X=end_x, Y=0)])
+    monkeypatch.setattr(holes, "sketch_slot", lambda *args: slot)
+    with pytest.raises(RuntimeError, match="槽宽或槽位置偏移"):
+        holes.create_semicircular_slot(FakeModel(), (0, 0), (.03, 0), .006)
+    assert not fake_ops["cuts"]

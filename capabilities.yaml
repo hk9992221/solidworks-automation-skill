@@ -307,6 +307,16 @@
       "allowed_modes": ["interactive", "reviewed"]
     },
     {
+      "id": "native_iso_hole_wizard",
+      "label": "原生 ISO 异型孔向导",
+      "level": "pilot",
+      "backends": ["solidworks-com"],
+      "verified_versions": [],
+      "dependencies": ["SolidWorks", "pywin32", "swconst.tlb", "Hole Wizard ISO database"],
+      "limitations": ["限单实体零件单个平面，需使用本机 ISO 数据库的精确规格名。已完成离线回归，须在真实宿主复核，不自动转换为草图切除。"],
+      "allowed_modes": ["interactive", "reviewed"]
+    },
+    {
       "id": "holes_and_finishing",
       "label": "孔槽、螺纹、圆角与倒角",
       "level": "verified",

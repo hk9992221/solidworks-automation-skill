@@ -134,7 +134,6 @@ def create_open_helical_spring(model, spec: OpenHelicalSpringSpec, plane_name: s
     model.ClearSelection2(True)
     if feature is None:
         raise RuntimeError("圆形截面扫描失败")
-    feature.Name = "OpenHelicalSpring"
     if not model.ForceRebuild3(False):
         raise RuntimeError("弹簧重建失败")
     bodies = tuple(get_com_member(model, "GetBodies2", 0, False) or ())

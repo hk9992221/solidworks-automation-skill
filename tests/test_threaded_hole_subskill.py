@@ -7,6 +7,8 @@ import importlib.util
 import math
 import sys
 from pathlib import Path
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -53,9 +55,11 @@ def make_args(**overrides) -> argparse.Namespace:
 
 
 class FakeFeature:
-    """@brief 模拟可改名的 SolidWorks 特征。"""
+    """@brief 模拟只读原生名称。"""
 
-    Name = ""
+    @property
+    def Name(self):
+        return "螺纹线1"
 
 
 class FakeFeatureManager:
@@ -237,22 +241,27 @@ def test_metadata_only_representation_is_not_verified() -> None:
 
 def test_cosmetic_thread_is_detected_as_cut_subfeature() -> None:
     """@brief CosmeticThread 是孔/切除的子特征，不能只遍历顶层特征。"""
-    params = threaded.build_params(make_args())
-    cosmetic = FakeTreeFeature("CosmeticThread_M6x1.0_Internal_Blind_RH", "CosmeticThread")
-    chamfer = FakeTreeFeature("Chamfer_Thread_Mouth", "Chamfer")
+    cosmetic = FakeTreeFeature("装饰螺纹线1", "CosmeticThread")
+    chamfer = FakeTreeFeature("倒角1", "Chamfer")
     cut = FakeTreeFeature(
-        "Cut_M6x1.0_Tap_Drill",
+        "切除-拉伸1",
         "ICE",
         next_feature=chamfer,
         first_subfeature=cosmetic,
     )
 
-    evidence = threaded.collect_thread_feature_evidence(FakeTreeModel(cut), params, visible_segments=0)
+    feature_map = {}
+    threaded._remember(feature_map, "cosmetic", cosmetic)
+    threaded._remember(feature_map, "tap_drill", cut)
+    threaded._remember(feature_map, "mouth_chamfer", chamfer)
+    evidence = threaded.collect_thread_feature_evidence(FakeTreeModel(cut), feature_map, visible_segments=0)
+    assert evidence["has_tap_drill_cut"]
+    assert evidence["has_mouth_chamfer"]
 
     assert evidence["representation"] == "cosmetic-thread"
     assert evidence["has_cosmetic_thread"] is True
     cosmetic_item = next(item for item in evidence["features"] if item["type"] == "CosmeticThread")
-    assert cosmetic_item["parent"] == "Cut_M6x1.0_Tap_Drill"
+    assert cosmetic_item["parent"] == "切除-拉伸1"
 
 
 @pytest.mark.parametrize("basename", ["../escape", "folder/name", "bad:name", ".."])
@@ -260,3 +269,72 @@ def test_basename_cannot_escape_output_directory(basename) -> None:
     """@brief 输出基名不能携带路径或 Windows 非法字符。"""
     with pytest.raises(ValueError):
         threaded.validate_basename(basename)
+
+
+def test_feature_map_cannot_validate_an_old_name_or_mismatched_type():
+    feature = FakeTreeFeature("Thread_M6x1.0_Internal_Blind_RH", "ICE")
+    feature_map = {"thread": {"name": feature.Name, "type": "SweepThread"}}
+    result = threaded.collect_thread_feature_evidence(FakeTreeModel(feature), feature_map, 0)
+    assert result["representation"] == "metadata-only"
+    with pytest.raises(RuntimeError, match="实际名称"):
+        threaded._remember({}, "thread", FakeTreeFeature("", "SweepThread"))
+
+
+def test_native_helix_name_is_recorded_and_used_for_hiding(monkeypatch):
+    params = threaded.build_params(make_args())
+    helix = FakeTreeFeature("3D草图7", "3DProfileFeature")
+    helix.Select2 = lambda append, mark: True
+    monkeypatch.setattr(threaded, "locate_hole_mouth_edge", lambda *_a, **_kw: (None, (0, .016, 0)))
+    entered = []
+    hidden = []
+    model = SimpleNamespace(
+        ClearSelection2=lambda flag: None, BlankSketch=lambda: hidden.append(True),
+        FeatureByName=lambda name: helix if name == "3D草图7" else None,
+        SketchManager=SimpleNamespace(ActiveSketch=SimpleNamespace(GetFeature=lambda: helix),
+                                      Insert3DSketch=lambda flag: entered.append(flag),
+                                      CreateLine=lambda *args: object()),
+    )
+    refs = {}
+    count = threaded.add_visible_thread_helix(model, params, refs)
+    assert count == threaded.visible_helix_plan(params)["segment_count"]
+    assert entered == [True, True]
+    assert refs["helix"]["name"] == "3D草图7"
+    assert threaded.collect_thread_feature_evidence(FakeTreeModel(helix), refs, count)["has_visible_helix"]
+    assert threaded.hide_visible_thread_sketch(model, refs["helix"]["name"])
+    assert hidden == [True]
+
+
+def test_open_part_is_never_closed_or_overwritten(monkeypatch, tmp_path):
+    doc = SimpleNamespace(GetTitle=lambda: "Sample.SLDPRT *")
+    session = SimpleNamespace(sw=SimpleNamespace(GetDocuments=lambda: [doc]))
+    monkeypatch.setattr(threaded, "SolidWorksSession", lambda **kw: session)
+    with pytest.raises(RuntimeError, match="同名文档已打开"):
+        threaded.create_threaded_hole_block(threaded.build_params(make_args()), tmp_path, "sample")
+
+
+@pytest.mark.parametrize("blocked", ["base", "pilot"])
+def test_template_definition_errors_stop_before_feature(monkeypatch, tmp_path, blocked):
+    model = SimpleNamespace(SketchManager=SimpleNamespace(ActiveSketch=SimpleNamespace(Name="草图2")))
+    session = SimpleNamespace(sw=SimpleNamespace(GetDocuments=lambda: []), new_part=lambda: model)
+    monkeypatch.setattr(threaded, "SolidWorksSession", lambda **kw: session)
+    monkeypatch.setattr(threaded, "sketch", lambda *args: nullcontext("草图1"))
+    monkeypatch.setattr(threaded, "sketch_rectangle", lambda *args: object())
+    monkeypatch.setattr(threaded, "sketch_circle", lambda *args: object())
+    monkeypatch.setattr(threaded, "create_offset_plane", lambda *args: "基准面1")
+    monkeypatch.setattr(threaded, "cut_hole_from_sketch", lambda *_a, **_kw: pytest.fail("unexpected cut"))
+    bosses = []
+
+    def boss(*args, **kwargs):
+        bosses.append(True)
+        return FakeTreeFeature("凸台-拉伸1", "Boss")
+
+    def define(*args):
+        if blocked == "base" or bosses:
+            raise RuntimeError("underdefined")
+        return {"status": "pass"}
+
+    monkeypatch.setattr(threaded, "extrude_boss", boss)
+    monkeypatch.setattr(threaded, "fully_define_sketch", define)
+    with pytest.raises(RuntimeError, match="underdefined"):
+        threaded.create_threaded_hole_block(threaded.build_params(make_args()), tmp_path, "sample")
+    assert len(bosses) == int(blocked == "pilot")

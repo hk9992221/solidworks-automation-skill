@@ -1,0 +1,298 @@
+"""Native ISO Hole Wizard pilot for a single planar face of a single solid part.
+
+SW API Help: Create Hole Wizard Feature Data Object and Hole Wizard Feature
+(VBA), Get and Add Sketch Points in Hole Wizard Feature (VB.NET),
+swWzdHoleStandardFastenerTypes_e, swWzdHoleTypes_e. All public lengths are mm.
+"""
+from __future__ import annotations
+
+import math
+
+try:
+    from .sw_connect import create_empty_dispatch_variant, get_com_member as read
+    from .sw_sketch_quality import fully_define_sketch, inspect_sketch
+except ImportError:
+    from sw_connect import create_empty_dispatch_variant, get_com_member as read
+    from sw_sketch_quality import fully_define_sketch, inspect_sketch
+
+
+# swWzdGeneralHoleTypes_e, swWzdHoleStandardFastenerTypes_e, concrete
+# swWzdHoleTypes_e returned by the database for blind and through-all holes.
+_ISO = 8
+_KINDS = {
+    "counterbore": (0, 139, range(10, 14), range(14, 22)),   # ISOSocketHeadCap
+    "countersink": (1, 140, {24, 43}, {29, 30, 44, 45}),    # ISOSocketCTSKFlatHead
+    "clearance": (2, 144, {22, 23}, {25, 26, 27, 28}),      # ISOScrewClearances
+    "tapped": (4, 147, {31, 32, 46, 47, 56}, {33, 34, 35, 36, *range(48, 56)}),
+}
+_TOL_M = 1e-6
+
+
+def _feature_id():
+    """Read the local swFmHoleWzd enum; avoid assuming a dispatch ID or version."""
+    if __package__:
+        from .sw_capability_probe import _find_typelib
+        from .sw_connect import pythoncom
+    else:
+        from sw_capability_probe import _find_typelib
+        from sw_connect import pythoncom
+
+    path = _find_typelib([r"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS*\swconst.tlb"])
+    if not path:
+        raise RuntimeError("找不到 swconst.tlb，请检查 SOLIDWORKS_TYPELIB_DIRS")
+    library = pythoncom.LoadTypeLib(str(path))
+    for index in range(library.GetTypeInfoCount()):
+        if library.GetDocumentation(index)[0] != "swFeatureNameID_e":
+            continue
+        info = library.GetTypeInfo(index)
+        for i in range(info.GetTypeAttr()[7]):  # TYPEATTR.cVars, as in pywin32 genpy
+            item = info.GetVarDesc(i)
+            if info.GetNames(item[0])[0] == "swFmHoleWzd":
+                return int(item[1])
+    raise RuntimeError("swconst.tlb 缺少 swFeatureNameID_e.swFmHoleWzd")
+
+
+def _positive(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} 必须为有限正数")
+    return value
+
+
+def _positions(positions_mm):
+    if not isinstance(positions_mm, (list, tuple)) or not 1 <= len(positions_mm) <= 100:
+        raise ValueError("positions_mm 需要 1–100 个三维孔位")
+    points = []
+    for xyz in positions_mm:
+        if not isinstance(xyz, (list, tuple)) or len(xyz) != 3:
+            raise ValueError("每个孔位都必须是模型空间的 [x, y, z]，单位 mm")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in xyz):
+            raise ValueError("孔位必须为有限数")
+        point = tuple(v / 1000 for v in xyz)
+        if any(math.dist(point, other) <= 2 * _TOL_M for other in points):
+            raise ValueError("孔位重复或无法在定位公差内区分")
+        points.append(point)
+    return points
+
+
+def _check_spec(data, kind, size, end):
+    """Detect rejected sizes, substituted standards and wrong end conditions."""
+    _, fastener, blind_types, through_types = _KINDS[kind]
+    values = {key: int(read(data, key)) for key in ("Standard2", "FastenerType2", "EndCondition", "Type")}
+    values["FastenerSize"] = str(read(data, "FastenerSize")).strip()
+    if (values["Standard2"] != _ISO or values["FastenerType2"] != fastener
+            or values["FastenerSize"].casefold() != size.casefold()
+            or values["EndCondition"] != end
+            or values["Type"] not in (through_types if end else blind_types)):
+        raise RuntimeError(f"异型孔库返回的标准、紧固件、规格或终止条件不符，请核查本机孔库: {values}")
+    return values
+
+
+def _measure(data, kind, depth, thread_depth):
+    """Use the properties valid for this concrete hole type, all in SI internally."""
+    through = depth is None
+    diameter = "TapDrillDiameter" if kind == "tapped" else "HoleDiameter"
+    main = ("Thru" if through else "") + diameter
+    fields = [main]
+    if kind == "counterbore":
+        fields.extend(("CounterBoreDiameter", "CounterBoreDepth"))
+    if kind == "countersink":
+        fields.extend(("CounterSinkDiameter", "CounterSinkAngle"))
+    if kind == "tapped":
+        if int(read(data, "ThreadEndCondition")) != int(through):
+            raise RuntimeError("螺纹终止条件不符")
+        fields.append("ThreadDiameter")
+    if not through:
+        fields.append("TapDrillDepth" if kind == "tapped" else "HoleDepth")
+    if thread_depth is not None:
+        fields.append("ThreadDepth")
+    measured = {}
+    for key in fields:
+        value = _positive(float(read(data, key)), key)
+        if key == "CounterSinkAngle":
+            measured[key + "_deg"] = math.degrees(value)
+        else:
+            measured[key + "_mm"] = value * 1000
+        if key in {"HoleDepth", "TapDrillDepth", "ThreadDepth"}:
+            expected = thread_depth if key == "ThreadDepth" else depth
+            if abs(value - expected / 1000) > _TOL_M:
+                raise RuntimeError(f"{key} 深度不符，实际 {value * 1000} mm")
+    return measured
+
+
+def _select_face(model, points):
+    if not model.Extension.SelectByID2("", "FACE", *points[0], False, 0, create_empty_dispatch_variant(), 0):
+        raise RuntimeError("首孔坐标未选中实体面")
+    face = model.SelectionManager.GetSelectedObject6(1, -1)
+    if face is None or not read(read(face, "GetSurface"), "IsPlane"):
+        raise ValueError("仅支持单一平面上的孔组")
+    for point in points:
+        nearest = read(face, "GetClosestPointOn", *point)
+        if not nearest or not math.dist(point, nearest[:3]) <= _TOL_M:
+            raise ValueError("所有孔位必须落在同一个平面实体面上")
+
+
+def _feature_type(feature):
+    """Instant3D can mask the underlying feature type with ICE."""
+    kind = read(feature, "GetTypeName2")
+    return read(feature, "GetTypeName") if kind == "ICE" else kind
+
+
+def _location_feature(feature):
+    # SW Hole Wizard Positions: location sketch precedes the profile sketch.
+    child = read(feature, "GetFirstSubFeature")
+    while child is not None:
+        kind = _feature_type(child)
+        if kind == "3DProfileFeature":
+            raise RuntimeError("不支持 3D 定位草图")
+        if kind == "ProfileFeature":
+            return child
+        child = read(child, "GetNextSubFeature")
+    raise RuntimeError("找不到原生异型孔定位草图")
+
+
+def _local_points(sketch, points):
+    # IMathTransform.ArrayData: row-vector rotation, translation, scale.
+    a = read(read(sketch, "ModelToSketchTransform"), "ArrayData")
+    if len(a) != 16 or not all(math.isfinite(x) for x in a[:13]) or not math.isclose(a[12], 1.0):
+        raise RuntimeError("无法核对草图坐标变换")
+    local = [tuple(sum(p[j] * a[3*j+i] for j in range(3)) + a[9+i] for i in range(3)) for p in points]
+    if any(abs(p[2]) > _TOL_M for p in local):
+        raise RuntimeError("定位草图平面和目标面不一致")
+    return local
+
+
+def _assert_positions(sketch, data, points):
+    expected = _local_points(sketch, points)
+    actual = [tuple(float(read(pt, axis)) for axis in "XYZ") for pt in read(data, "GetSketchPoints") or ()]
+    if len(actual) != len(expected) or int(read(data, "GetSketchPointCount")) != len(expected):
+        raise RuntimeError(f"异型孔孔数不符，预期 {len(expected)}，实际 {len(actual)}")
+    remaining = actual.copy()
+    for point in expected:
+        match = next((p for p in remaining if math.dist(point, p) <= _TOL_M), None)
+        if match is None:
+            raise RuntimeError(f"孔位偏差超限，目标草图坐标 {point} m")
+        remaining.remove(match)
+    return [[v * 1000 for v in p] for p in actual]
+
+
+def _dimension_locations(model, location, points):
+    manager = model.SketchManager
+    model.ClearSelection2(True)
+    if not location.Select2(False, 0):
+        raise RuntimeError("无法选中异型孔定位草图")
+    try:
+        read(model, "EditSketch")
+        active = read(manager, "ActiveSketch")
+        if active is None:
+            raise RuntimeError("无法编辑异型孔定位草图")
+        local = _local_points(active, points)
+        previous = manager.AddToDB
+        try:
+            manager.AddToDB = True
+            for x, y, _ in local[1:]:
+                if manager.CreatePoint(x, y, 0.0) is None:
+                    raise RuntimeError("添加异型孔定位点失败")
+        finally:
+            manager.AddToDB = previous
+        fully_define_sketch(model)
+    finally:
+        if read(manager, "ActiveSketch") is not None:
+            manager.InsertSketch(True)
+
+
+def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
+                       end_condition="through_all", depth_mm=None, thread_depth_mm=None):
+    """Create one native HoleWzd; never rename, degrade, auto-retry or save.
+
+    positions_mm contains model-space entry points on one planar face. A
+    failed mutation can leave a partial feature, indicated by review_required.
+    """
+    result = {"status": "blocked", "feature_created": False, "stage": "preflight",
+              "feature_name": None, "sketch_name": None, "fully_defined": False}
+    selection_used = False
+    try:
+        if standard != "ISO" or hole_type not in _KINDS or end_condition not in ("blind", "through_all"):
+            raise ValueError("无效的 ISO 异型孔类型或终止条件")
+        if not isinstance(size, str) or not size.strip() or len(size) > 100 or "\x00" in size:
+            raise ValueError("请提供本机 ISO 孔库中的精确尺寸字符串")
+        size = size.strip()
+        points = _positions(positions_mm)
+        end = int(end_condition == "through_all")
+        if end and depth_mm is not None:
+            raise ValueError("贯穿孔不可指定深度")
+        if not end:
+            _positive(depth_mm, "depth_mm")
+        if hole_type == "tapped" and not end:
+            if _positive(thread_depth_mm, "thread_depth_mm") > depth_mm:
+                raise ValueError("螺纹深度超过底孔深度")
+        elif thread_depth_mm is not None:
+            raise ValueError("仅盲攻丝孔接受 thread_depth_mm")
+        if read(model, "GetType") != 1 or len(read(model, "GetBodies2", 0, False) or ()) != 1:
+            raise ValueError("异型孔试用功能仅支持单实体零件")
+        if read(model.SketchManager, "ActiveSketch") is not None:
+            raise ValueError("请先退出当前草图")
+        result["stage"] = "catalog"
+        manager = model.FeatureManager
+        data = manager.CreateDefinition(_feature_id())
+        if data is None:
+            raise RuntimeError("无法创建 swFmHoleWzd 定义")
+        generic, fastener, _, _ = _KINDS[hole_type]
+        data.InitializeHole(generic, _ISO, fastener, size, end)
+        if hole_type == "tapped":
+            data.ThreadEndCondition = end
+            if not end:
+                data.TapDrillDepth = depth_mm / 1000
+                data.ThreadDepth = thread_depth_mm / 1000
+        elif not end:
+            data.HoleDepth = depth_mm / 1000
+        _check_spec(data, hole_type, size, end)
+        _measure(data, hole_type, depth_mm, thread_depth_mm)
+
+        result["stage"] = "face"
+        selection_used = True
+        model.ClearSelection2(True)
+        _select_face(model, points)
+        result.update(stage="create", status="review_required", feature_created=None)
+        feature = manager.CreateFeature(data)
+        if feature is None:
+            raise RuntimeError("CreateFeature 未返回异型孔，请核对特征树")
+        result["feature_created"] = True
+        result["feature_name"] = read(feature, "Name")
+        if _feature_type(feature) != "HoleWzd" or not result["feature_name"]:
+            raise RuntimeError("未能确认 HoleWzd 特征及其实际名称")
+        result["stage"] = "locate"
+        location = _location_feature(feature)
+        result["sketch_name"] = read(location, "Name")
+        if not result["sketch_name"]:
+            raise RuntimeError("无法回读定位草图名称")
+        _assert_positions(read(location, "GetSpecificFeature2"), read(feature, "GetDefinition"), points[:1])
+        _dimension_locations(model, location, points)
+        result["stage"] = "rebuild"
+        if read(model.SketchManager, "ActiveSketch") is not None or not model.ForceRebuild3(False):
+            raise RuntimeError("退出定位草图或重建失败")
+        result["stage"] = "verify"
+        data = read(feature, "GetDefinition")
+        result["specification"] = _check_spec(data, hole_type, size, end)
+        result["measurements"] = _measure(data, hole_type, depth_mm, thread_depth_mm)
+        location = _location_feature(feature)
+        sketch = read(location, "GetSpecificFeature2")
+        result["sketch_positions_mm"] = _assert_positions(sketch, data, points)
+        result["hole_count"] = len(result["sketch_positions_mm"])
+        result["sketch_quality"] = inspect_sketch(sketch, model)
+        if result["sketch_quality"]["status"] != "pass":
+            raise RuntimeError("重建后定位草图未通过驱动尺寸及约束检查")
+        if (read(feature, "Name") != result["feature_name"]
+                or read(location, "Name") != result["sketch_name"] or _feature_type(feature) != "HoleWzd"):
+            raise RuntimeError("重建后异型孔或定位草图的身份变化")
+        result.update(status="ok", stage="complete", fully_defined=True, feature_type="HoleWzd")
+    except Exception as exc:
+        result["error"] = str(exc)
+    finally:
+        if selection_used:
+            try:
+                model.ClearSelection2(True)
+            except Exception as exc:
+                result.update(status="review_required", cleanup_error=str(exc))
+    if result["status"] != "ok" and result["feature_created"] is not False:
+        result["suggestion"] = "可能已经创建部分特征，请检查当前零件。不要自动重试或保存。"
+    return result

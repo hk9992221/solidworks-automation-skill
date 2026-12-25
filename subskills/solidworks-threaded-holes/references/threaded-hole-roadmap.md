@@ -15,6 +15,8 @@
 
 ### 1. Hole Wizard5 / WizardHoleFeatureData2
 
+本 Fork 已接入 [原生 ISO 向导试用接口](../../../references/native-parametric-modeling.md)，通过 `InitializeHole` 和 `CreateFeature` 创建单平面标准孔并检查定位草图。以下目标仍需按标准逐项实现和真机验证。
+
 目标：在用户要求标准孔标注、孔表或数据库驱动螺纹规格时，优先创建原生 Hole Wizard 攻丝孔，而不是底孔 + Thread 组合。
 
 需要实现：

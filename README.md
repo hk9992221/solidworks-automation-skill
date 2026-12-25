@@ -1,5 +1,9 @@
 # SolidWorks Automation Skill
 
+> **hk9992221 的参数化建模 Fork** · [安装、异型孔示例和 SW2026 验收](references/native-parametric-modeling.md)
+>
+> 普通开孔保留原生名称，默认检查尺寸驱动和完全定义状态。新增原生 ISO 异型孔向导试用接口，支持规则孔阵列的设计规格。请从本仓库源码安装。下方上游发行包、徽章及历史真机记录均未覆盖本次修改。
+
 **AI Skill + MCP toolkit for reliable desktop CAD automation.**
 
 让 Codex、Claude、Cursor 等 Agent 通过自然语言调用真实 CAD 软件，并对执行结果进行验证与追踪。
@@ -8,7 +12,7 @@
 
 工具调用成功，不代表任务真的完成；需要 Review 的任务会经过结果验证后再交付。
 
-当前发布版本为 **v2.2.0**。本版交付 SolidWorks 实时执行预览、AutoCAD 中文字体与 DXF 制图检查报告，以及 Codex 只读权限、筋特征、可选实例附着回退和孔失败诊断改进。工程阶段复核继续保留。技能 ZIP、MCPB、CAD Studio 安装版与便携版使用同版运行时。下载和升级见 [v2.2.0 发布说明](docs/releases/v2.2.0.md)。
+上游基线发布版本为 **v2.2.0**。本版交付 SolidWorks 实时执行预览、AutoCAD 中文字体与 DXF 制图检查报告，以及 Codex 只读权限、筋特征、可选实例附着回退和孔失败诊断改进。工程阶段复核继续保留。技能 ZIP、MCPB、CAD Studio 安装版与便携版使用同版运行时。下载和升级见 [v2.2.0 发布说明](docs/releases/v2.2.0.md)。
 
 > **主线新增（尚未发版）**：实体身份预览（面 PID + 逐面 GLB，应用内点面/剖切/局部放大）、变更快照与实体级影响分析、结构/PDF Diff、受影响项重生成复核闭环。命令与契约见 [references/drawing.md](references/drawing.md)。
 
@@ -86,7 +90,7 @@ python scripts/sw_capability_probe.py  # 类型库与能力清单
 ### Option 1 — Skill
 
 ```powershell
-npx github:wzyn20051216/solidworks-automation-skill --target claude
+npx github:hk9992221/solidworks-automation-skill --target claude
 ```
 
 该命令获取本仓库并执行根目录的 `install.js`（`package.json` 的 `bin` 入口）。
@@ -119,7 +123,7 @@ npx github:wzyn20051216/solidworks-automation-skill --target claude
 支持 MCPB 的 Windows 桌面客户端可导入发布页的标准 `.mcpb` 扩展。若当前发行尚未附带该文件，也可从 Git 检出构建。首次安装、`uv` 准备和构建方法见 [MCPB 扩展说明](mcp-server/README.md#windows-mcpb-扩展)。
 
 ```powershell
-git clone https://github.com/wzyn20051216/solidworks-automation-skill.git
+git clone https://github.com/hk9992221/solidworks-automation-skill.git
 cd solidworks-automation-skill
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -132,7 +136,7 @@ node mcp-server/register_all_ai_mcp.js --clients codex,claude-code,cursor --pyth
 
 ### Option 3 — CAD Studio 桌面版
 
-从 [GitHub Releases](https://github.com/wzyn20051216/solidworks-automation-skill/releases) 下载 Windows 安装包。
+若只需上游桌面版，可从 [上游 GitHub Releases](https://github.com/wzyn20051216/solidworks-automation-skill/releases) 下载 Windows 安装包。
 
 桌面端启动本地执行器时，如果 Windows 没有可用的 Python 3.10+，会尝试通过 winget 为当前用户安装 Python 3.12；无法安装时显示错误。环境诊断仍只读。SolidWorks 必须由用户另行安装并具备许可；API 查证所需的 7-Zip、Python 包和可验证的本地 API Help 按需自动配置，详情见 [`references/api-lookup.md`](references/api-lookup.md)。
 
@@ -240,7 +244,7 @@ Artifacts + Evidence
 
 近期原生 SolidWorks 回归以 **2026 SP1.1** 为基线，部分能力另有 **2024** 真机记录。以 [能力清单](capabilities.yaml) 中对应能力的 `verified_versions`、等级和限制为准；未列出的版本需单独验证。环境诊断只检查安装和运行条件，工程功能按实际任务验收。
 
-**完整模式暴露 72 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
+**完整模式暴露 73 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
 `sw_describe_tool` / `sw_call_tool`）。原有命名工具保持兼容；发现模式
 按需检索；写操作经过策略检查，审批行为与信任边界取决于配置。模式切换、审批与回滚见
 [`mcp-server/README.md`](mcp-server/README.md)。

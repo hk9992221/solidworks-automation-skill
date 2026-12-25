@@ -225,7 +225,7 @@ test('非 Windows 默认拒绝，加 flag 才放行并给出限制说明', () =>
 test('远端地址归一化忽略 .git 与尾斜杠和大小写', () => {
   const expected = normalizeRemote(REPO_URL);
   assert.equal(normalizeRemote(`${REPO_URL}/`), expected);
-  assert.equal(normalizeRemote('https://github.com/WZYN20051216/solidworks-automation-skill'), expected);
+  assert.equal(normalizeRemote('https://github.com/HK9992221/solidworks-automation-skill'), expected);
   assert.notEqual(normalizeRemote('https://github.com/other/repo.git'), expected);
 });
 
@@ -239,6 +239,7 @@ test('inspectTarget 区分 absent / foreign / managed / foreign-remote', () => {
   assert.equal(inspectTarget(path.join(root, 'missing'), null).state, 'absent');
   assert.equal(inspectTarget(plain, null).state, 'foreign');
   assert.equal(inspectTarget(owned, () => REPO_URL).state, 'managed');
+  assert.equal(inspectTarget(owned, () => 'https://github.com/wzyn20051216/solidworks-automation-skill.git').state, 'foreign-remote');
   assert.equal(inspectTarget(owned, () => 'https://github.com/other/repo.git').state, 'foreign-remote');
   assert.equal(inspectTarget(owned, () => '').state, 'foreign');
 });

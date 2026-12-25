@@ -291,3 +291,55 @@ def test_countersink_invalid_angle_reports_error(bad_angle):
         item["code"] == "SPEC_NUMBER_INVALID" and item["field"] == "holes[0].angle"
         for item in result["errors"]
     )
+
+
+def test_linear_pattern_units_and_counts_survive_validation():
+    spec = minimal_spec(units="in")
+    spec["holes"][0]["pattern"] = {"type": "linear", "count": 3, "dx": -1, "count2": 2, "dy2": 0.5}
+    pattern = validate_design_spec(spec)["normalized"]["holes"][0]["pattern"]
+    assert pattern == {"type": "linear", "count": 3, "dx": -25.4, "dy": 0, "count2": 2, "dx2": 0, "dy2": 12.7}
+
+
+def test_circular_pattern_scales_radius_only():
+    spec = minimal_spec(units="cm")
+    spec["holes"][0]["pattern"] = {"type": "circular", "count": 4, "radius": 2,
+                                     "start_angle": 90, "axis_name": "Axis1"}
+    pattern = validate_design_spec(spec)["normalized"]["holes"][0]["pattern"]
+    assert pattern == {"type": "circular", "count": 4, "radius": 20, "start_angle": 90, "axis_name": "Axis1"}
+
+
+@pytest.mark.parametrize("pattern", [
+    None, {}, {"type": "unsupported", "count": 5},
+    {"type": "linear", "count": 1, "dx": 5},
+    {"type": "linear", "count": 3.5, "dx": 5},
+    {"type": "linear", "count": 3, "dx": 0},
+    {"type": "linear", "count": 3, "dx": 1, "dy": 1},
+    {"type": "linear", "count": 3, "dx": 5, "dz": 5},
+    {"type": "linear", "count": 3, "dx": float("nan")},
+    {"type": "linear", "count": 3, "dx": 1, "count2": 2, "dx2": 1},
+    {"type": "linear", "count": 11, "dx": 1, "count2": 20, "dy2": 1},
+    {"type": "circular", "count": 3, "radius": float("inf")},
+    {"type": "circular", "count": 3, "radius": 5, "angle": 180},
+    {"type": "circular", "count": 3, "radius": -1},
+])
+def test_pattern_never_silently_ignored(pattern):
+    spec = minimal_spec()
+    spec["holes"][0]["pattern"] = pattern
+    result = validate_design_spec(spec)
+    assert result["status"] == "error"
+    assert result["errors"][0]["code"] == "SPEC_PATTERN_INVALID"
+
+
+def test_combined_pattern_limit_and_instance_id_collisions():
+    spec = minimal_spec()
+    spec["holes"][0]["pattern"] = {"type": "linear", "count": 200, "dx": 10}
+    spec["holes"].append({"type": "through", "id": "H1_2", "diameter": 3, "position": [5, 4]})
+    codes = {error["code"] for error in validate_design_spec(spec)["errors"]}
+    assert {"SPEC_HOLES_TOO_MANY", "SPEC_HOLE_ID_DUPLICATE"} <= codes
+
+
+def test_composite_hole_pattern_rejected_before_modeling():
+    spec = minimal_spec()
+    spec["holes"][0].update(type="counterbore", counterbore_depth=2, counterbore_diameter=10,
+                            pattern={"type": "linear", "count": 3, "dx": 15})
+    assert validate_design_spec(spec)["errors"][0]["code"] == "SPEC_PATTERN_UNSUPPORTED"

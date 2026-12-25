@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -78,7 +79,7 @@ def to_mm(value, units: str) -> float:
     """把规格中的长度值换算为毫米。"""
     try:
         return float(value) * unit_scale(units)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise DesignSpecError("SPEC_NUMBER_INVALID", f"期望数值，收到 {value!r}") from exc
 
 
@@ -86,8 +87,10 @@ def _positive(value, field, where=""):
     """校验正数。"""
     try:
         number = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise DesignSpecError("SPEC_NUMBER_INVALID", f"期望数值，收到 {value!r}", field) from exc
+    if isinstance(value, bool) or not math.isfinite(number):
+        raise DesignSpecError("SPEC_NUMBER_INVALID", "期望有限数值", field)
     if number <= 0:
         raise DesignSpecError("SPEC_NOT_POSITIVE", f"必须为正数，收到 {number}", field)
     return number
@@ -95,16 +98,75 @@ def _positive(value, field, where=""):
 
 def _position(value, field):
     """校验二维/三维坐标。"""
-    if not isinstance(value, (list, tuple)) or len(value) < 2:
+    if not isinstance(value, (list, tuple)) or len(value) not in (2, 3):
         raise DesignSpecError("SPEC_POSITION_INVALID", f"期望 [x, y] 或 [x, y, z]，收到 {value!r}", field)
     result = []
     for item in value[:3]:
         try:
-            result.append(float(item))
-        except (TypeError, ValueError) as exc:
+            number = float(item)
+            if isinstance(item, bool) or not math.isfinite(number):
+                raise ValueError()
+            result.append(number)
+        except (TypeError, ValueError, OverflowError) as exc:
             raise DesignSpecError("SPEC_POSITION_INVALID", f"坐标含非数值 {item!r}", field) from exc
     while len(result) < 3:
         result.append(0.0)
+    return result
+
+
+def normalize_pattern(raw, field, scale=1.0):
+    """规格和直接调用共享的阵列校验。长度统一为 mm，角度保持度。"""
+    def invalid(message):
+        raise DesignSpecError("SPEC_PATTERN_INVALID", message, field)
+
+    def count(key):
+        value = raw.get(key)
+        if type(value) is not int or not 2 <= value <= MAX_HOLES:
+            invalid(f"{key} 必须是 2–{MAX_HOLES} 的整数，含母孔")
+        return value
+
+    def number(key, factor=1.0):
+        value = raw.get(key, 0)
+        try:
+            result = float(value) * factor
+        except (ValueError, TypeError, OverflowError):
+            invalid(f"{key} 必须是有限数")
+        if isinstance(value, bool) or not math.isfinite(result):
+            invalid(f"{key} 必须是有限数")
+        return round(result, 6)
+
+    if not isinstance(raw, dict):
+        invalid("pattern 必须是对象")
+    kind = str(raw.get("type", "")).strip().lower()
+    result = {"type": kind, "count": count("count")}
+    if kind == "linear":
+        if set(raw) - {"type", "count", "dx", "dy", "dz", "count2", "dx2", "dy2"}:
+            invalid("线性阵列存在未知字段")
+        if number("dz", scale):
+            invalid("当前建模仅支持 XY 面阵列，dz 必须为 0")
+        result.update(dx=number("dx", scale), dy=number("dy", scale))
+        if bool(result["dx"]) == bool(result["dy"]):
+            invalid("原生线性阵列需沿 X 或 Y 方向，dx 和 dy 必须恰有一个非零")
+        if set(raw) & {"count2", "dx2", "dy2"}:
+            result.update(count2=count("count2"), dx2=number("dx2", scale), dy2=number("dy2", scale))
+            if (bool(result["dx2"]) == bool(result["dy2"])
+                    or bool(result["dx2"]) == bool(result["dx"])):
+                invalid("第二方向必须与第一方向垂直且间距非零")
+    elif kind == "circular":
+        if set(raw) - {"type", "count", "radius", "start_angle", "axis_name"}:
+            invalid("圆周阵列存在未知字段，仅支持整周均布")
+        result.update(radius=number("radius", scale), start_angle=number("start_angle") % 360)
+        if result["radius"] <= 0:
+            invalid("圆周阵列 radius 必须为正数")
+        if "axis_name" in raw:
+            name = raw["axis_name"]
+            if not isinstance(name, str) or not name.strip():
+                invalid("axis_name 必须指向现有基准轴")
+            result["axis_name"] = name.strip()
+    else:
+        invalid("仅支持 linear 和 circular 阵列")
+    if result["count"] * result.get("count2", 1) > MAX_HOLES:
+        invalid(f"阵列总孔数超过 {MAX_HOLES}")
     return result
 
 
@@ -215,6 +277,7 @@ def validate_design_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
         holes = holes[:MAX_HOLES]
 
     seen_ids = set()
+    total_holes = 0
     for index, hole in enumerate(holes):
         where = f"holes[{index}]"
         if not isinstance(hole, dict):
@@ -233,9 +296,6 @@ def validate_design_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
         hole_id = hole.get("id")
         if hole_id is not None:
             hole_id = str(hole_id)
-            if hole_id in seen_ids:
-                errors.append({"code": "SPEC_HOLE_ID_DUPLICATE", "message": f"孔 id 重复: {hole_id}", "field": f"{where}.id"})
-            seen_ids.add(hole_id)
             entry["id"] = hole_id
         else:
             warnings.append(f"{where} 未提供 id；建议为每个孔命名以便追溯检验记录。")
@@ -283,7 +343,27 @@ def validate_design_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
                     except DesignSpecError as exc:
                         errors.append({"code": exc.code, "message": str(exc), "field": exc.field})
 
+        if "pattern" in hole:
+            try:
+                if hole_type not in {"through", "blind"}:
+                    raise DesignSpecError("SPEC_PATTERN_UNSUPPORTED", "原生阵列仅支持通孔或盲孔，不能只复制复合孔的底孔", f"{where}.pattern")
+                entry["pattern"] = normalize_pattern(hole["pattern"], f"{where}.pattern", scale)
+            except DesignSpecError as exc:
+                errors.append({"code": exc.code, "message": str(exc), "field": exc.field})
+
+        pattern = entry.get("pattern", {})
+        instances = pattern.get("count", 1) * pattern.get("count2", 1)
+        total_holes += instances
+        ids = {entry["id"]}
+        if pattern:
+            ids.update(f"{entry['id']}_{i+1}" for i in range(instances))
+        if seen_ids & ids:
+            errors.append({"code": "SPEC_HOLE_ID_DUPLICATE", "message": f"孔或实例 id 重复: {sorted(seen_ids & ids)}", "field": f"{where}.id"})
+        seen_ids.update(ids)
         normalized["holes"].append(entry)
+
+    if total_holes > MAX_HOLES:
+        errors.append({"code": "SPEC_HOLES_TOO_MANY", "message": f"含阵列共 {total_holes} 孔，超过上限 {MAX_HOLES}", "field": "holes"})
 
     # ---- fillets ----
     fillets = spec.get("fillets") or []
@@ -347,22 +427,22 @@ def validate_design_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
         if verify.get("hole_count") is not None:
             try:
                 normalized_verify["hole_count"] = int(verify["hole_count"])
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 errors.append({"code": "SPEC_NUMBER_INVALID", "message": "verify.hole_count 必须是整数", "field": "verify.hole_count"})
         if verify.get("tolerance_mm") is not None:
             try:
                 normalized_verify["tolerance_mm"] = abs(float(verify["tolerance_mm"]))
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 errors.append({"code": "SPEC_NUMBER_INVALID", "message": "verify.tolerance_mm 必须是数值", "field": "verify.tolerance_mm"})
         if verify.get("min_mass_g") is not None:
             try:
                 normalized_verify["min_mass_g"] = float(verify["min_mass_g"])
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 errors.append({"code": "SPEC_NUMBER_INVALID", "message": "verify.min_mass_g 必须是数值", "field": "verify.min_mass_g"})
         if verify.get("max_mass_g") is not None:
             try:
                 normalized_verify["max_mass_g"] = float(verify["max_mass_g"])
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 errors.append({"code": "SPEC_NUMBER_INVALID", "message": "verify.max_mass_g 必须是数值", "field": "verify.max_mass_g"})
         normalized["verify"] = normalized_verify
     else:

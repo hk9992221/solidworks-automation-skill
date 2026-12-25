@@ -93,7 +93,7 @@ def harness(monkeypatch):
         record["part"].append(("circle", cx, cy, radius))
 
     def extrude_boss(model, sketch_name, depth, **kwargs):
-        record["part"].append(("extrude_boss", sketch_name, depth))
+        record["part"].append(("extrude_boss", sketch_name, depth, kwargs.get("direction")))
         return types.SimpleNamespace(Name="Boss-Extrude1")
 
     def fillet(model, radius, edges=None):
@@ -121,6 +121,11 @@ def harness(monkeypatch):
     monkeypatch.setattr(build_from_spec, "extrude_boss", extrude_boss)
     monkeypatch.setattr(build_from_spec, "fillet", fillet)
     monkeypatch.setattr(build_from_spec, "sketch", sketch)
+    def define(model):
+        record["part"].append(("define",))
+        return {"status": "pass", "driving_dimensions": ["D1@Sketch1"]}
+
+    monkeypatch.setattr(build_from_spec, "fully_define_sketch", define)
 
     monkeypatch.setattr(
         build_from_spec, "select_edges",
@@ -193,6 +198,7 @@ def test_blind_hole_depth_converted_to_metres(harness):
     spec = base_spec(holes=[
         {"id": "H1", "type": "blind", "diameter_mm": 5.0, "depth_mm": 6.0, "position_mm": [10.0, 10.0, 0.0]}
     ])
+    spec["base"]["thickness_mm"] = 8.0
 
     result, record = run(spec, harness)
 
@@ -206,6 +212,7 @@ def test_counterbore_dimensions_converted_to_metres(harness):
         "id": "H1", "type": "counterbore", "diameter_mm": 6.6, "position_mm": [10.0, 10.0, 0.0],
         "counterbore_diameter_mm": 11.0, "counterbore_depth_mm": 6.0,
     }])
+    spec["base"]["thickness_mm"] = 8.0
 
     result, record = run(spec, harness)
 
@@ -251,6 +258,8 @@ def test_base_plate_thickness_converted(harness):
 
     extrude = next(call for call in record["part"] if call[0] == "extrude_boss")
     assert extrude[2] == pytest.approx(0.006)
+    assert extrude[3] is False
+    assert result["steps"][0]["sketch_quality"]["status"] == "pass"
 
 
 def test_cylinder_base_diameter_converted(harness):
@@ -339,7 +348,7 @@ def test_missing_feature_names_marks_hole_failed(harness, monkeypatch):
     """@brief 特征名为空视为失败，不能算成功。"""
     monkeypatch.setattr(
         build_from_spec, "create_through_hole",
-        lambda model, hole: {"feature_kind": "through", "feature_names": ()},
+        lambda model, **kwargs: {"feature_kind": "through", "feature_names": ()},
     )
     spec = base_spec(holes=[
         {"id": "H1", "type": "through", "diameter_mm": 6.6, "position_mm": [10.0, 10.0, 0.0]}
@@ -352,7 +361,7 @@ def test_missing_feature_names_marks_hole_failed(harness, monkeypatch):
 
 
 def test_creator_exception_is_recorded_not_raised(harness, monkeypatch):
-    """@brief 单个孔创建抛异常时记录并继续，不中断整个构建。"""
+    """@brief 单个孔创建抛异常时记录并停止后续操作。"""
 
     def raising(model, center=None, diameter=None, name="H", **kwargs):
         if name == "H2":
@@ -411,29 +420,26 @@ def test_hole_without_pattern_is_copied_not_aliased():
     assert expanded[0]["position_mm"] == [1.0, 2.0, 0.0]
 
 
-def test_pattern_count_is_clamped():
-    """@brief 异常的阵列数量被夹到合理范围，避免生成海量几何。"""
+def test_pattern_count_is_rejected():
+    """@brief 拒绝无效数量，不擅自修改用户规格。"""
     holes = [{
         "id": "B", "type": "through", "diameter_mm": 5.0, "position_mm": [0.0, 0.0, 0.0],
         "pattern": {"type": "circular", "count": 10**6, "radius": 30.0},
     }]
 
-    expanded = build_from_spec.expand_hole_patterns(holes)
+    with pytest.raises(ValueError, match="count"):
+        build_from_spec.expand_hole_patterns(holes)
 
-    assert len(expanded) <= 200
 
-
-def test_unknown_pattern_type_preserves_original_hole():
-    """@brief 未知阵列类型时保留原孔而不是丢弃。"""
+def test_unknown_pattern_type_rejected():
+    """@brief 未知阵列不能退化为单孔。"""
     holes = [{
         "id": "B", "type": "through", "diameter_mm": 5.0, "position_mm": [1.0, 2.0, 0.0],
         "pattern": {"type": "spiral", "count": 4},
     }]
 
-    expanded = build_from_spec.expand_hole_patterns(holes)
-
-    assert len(expanded) == 1
-    assert expanded[0]["position_mm"] == [1.0, 2.0, 0.0]
+    with pytest.raises(ValueError, match="linear"):
+        build_from_spec.expand_hole_patterns(holes)
 
 
 # ------------------------------------------------------------ 圆角
@@ -568,3 +574,156 @@ def test_mass_properties_included_in_measurements(harness):
     result, _ = run(base_spec(), harness, verify_geometry=True)
 
     assert result["measurements"]["mass_properties"]["mass_g"] == 500.0
+
+
+def _mock_native_model(monkeypatch, expected, condition=1, length=6.0):
+    model = FakeModel()
+    data = types.SimpleNamespace(GetEndCondition=lambda forward: condition, GetDepth=lambda forward: 0.003)
+    model.FeatureByName = lambda name: types.SimpleNamespace(GetDefinition=lambda: data)
+    readout = [{"position_mm": [x, y, 0], "axis": [0, 0, 1], "diameter_mm": 6, "axial_length_mm": length}
+               for x, y in expected]
+    monkeypatch.setattr(build_from_spec, "collect_geometry_measurements",
+                        lambda m: {"holes": readout, "hole_groups": readout})
+    return model
+
+
+def _pattern_spec():
+    return base_spec(holes=[{"id": "mount", "type": "through", "diameter_mm": 6, "position_mm": [10, 10, 0],
+                             "pattern": {"type": "linear", "count": 2, "dx": 80, "count2": 2, "dy2": 40}}])
+
+
+def test_one_native_pattern_uses_real_seed_and_measured_holes(monkeypatch, harness):
+    model = _mock_native_model(monkeypatch, [(10, 10), (90, 10), (10, 50), (90, 50)])
+    creator = mock.Mock(return_value={"feature_names": ("切除-拉伸3",)})
+    pattern = mock.Mock(return_value=types.SimpleNamespace(Name="线性阵列1"))
+    monkeypatch.setattr(build_from_spec, "create_through_hole", creator)
+    monkeypatch.setattr(build_from_spec, "linear_pattern", pattern)
+    result = build_from_spec.build_from_spec(model, _pattern_spec(), verify_geometry=False)
+    assert result["status"] == "ok", result
+    assert result["hole_count_created"] == result["hole_count_requested"] == 4
+    creator.assert_called_once_with(model, center=(.01, .01), diameter=.006, name="mount")
+    pattern.assert_called_once_with(model, "切除-拉伸3", 80, 0, 0, .08, 2, 0, 40, 0, .04, 2)
+    assert result["steps"][1]["pattern"]["feature"] == "线性阵列1"
+    assert result["steps"][-1]["evidence"]["status"] == "pass"
+
+
+def test_circular_pattern_uses_coaxial_face_and_radial_seed(monkeypatch, harness):
+    import math
+    model = _mock_native_model(monkeypatch, [(0, 35), (-35, 0), (0, -35), (35, 0)], condition=0, length=3)
+    surface = types.SimpleNamespace(IsCylinder=True, CylinderParams=[0, 0, .006, 0, 0, 1, .05])
+    face = types.SimpleNamespace(GetSurface=lambda: surface)
+    model.GetBodies2 = lambda *_: [types.SimpleNamespace(GetFaces=lambda: [face])]
+    spec = base_spec(base={"type": "cylinder", "diameter_mm": 100, "height_mm": 6},
+                     holes=[{"id": "bolt", "type": "blind", "diameter_mm": 6, "depth_mm": 3,
+                             "position_mm": [0, 0, 0], "pattern": {"type": "circular", "radius": 35,
+                                                                  "count": 4, "start_angle": 90}}])
+    pattern = mock.Mock(return_value=types.SimpleNamespace(Name="CirPattern1"))
+    monkeypatch.setattr(build_from_spec, "circular_pattern", pattern)
+    result = build_from_spec.build_from_spec(model, spec)
+    assert result["status"] == "ok", result
+    assert len(harness["holes"]) == 1
+    assert harness["holes"][0]["center"] == pytest.approx((0, .035))
+    pattern.assert_called_once_with(model, "bolt", face, math.tau, 4, equal_spacing=True)
+
+
+@pytest.mark.parametrize("condition,length,expected", [
+    (0, 6, [(10, 10), (90, 10), (10, 50), (90, 50)]),
+    (1, 4, [(10, 10), (90, 10), (10, 50), (90, 50)]),
+    (1, 6, [(10, 10)]),
+    (1, 6, [(10, 10), (89, 10), (10, 50), (90, 50)]),
+])
+def test_pattern_failures_never_claim_all_instances(monkeypatch, harness, condition, length, expected):
+    model = _mock_native_model(monkeypatch, expected, condition=condition, length=length)
+    monkeypatch.setattr(build_from_spec, "linear_pattern", lambda *_: types.SimpleNamespace(Name="Pattern1"))
+    result = build_from_spec.build_from_spec(model, _pattern_spec(), verify_geometry=False)
+    assert result["status"] == "error" and result["hole_count_created"] < 4
+    assert len(harness["holes"]) == 1
+
+
+@pytest.mark.parametrize("dx", [500, 4])
+def test_bad_pattern_geometry_stops_before_com(harness, dx):
+    spec = _pattern_spec()
+    spec["holes"][0]["pattern"]["dx"] = dx
+    result, record = run(spec, harness)
+    assert result["status"] == "error" and not record["part"] and not record["holes"]
+
+
+def test_base_requires_fully_defined_sketch_before_extrusion(monkeypatch, harness):
+    monkeypatch.setattr(build_from_spec, "fully_define_sketch", mock.Mock(side_effect=RuntimeError("underdefined")))
+    result, record = run(_pattern_spec(), harness)
+    assert result["status"] == "error" and "underdefined" in result["errors"][0]
+    assert not any(call[0] == "extrude_boss" for call in record["part"])
+    assert not record["holes"]
+
+
+@pytest.mark.parametrize("hole", [
+    {"type": "blind", "depth_mm": 6},
+    {"type": "counterbore", "counterbore_depth_mm": 7, "counterbore_diameter_mm": 8},
+    {"type": "counterbore", "counterbore_depth_mm": 4, "counterbore_diameter_mm": 20},
+    {"type": "through", "position_mm": [10, 10, 3]},
+])
+def test_reject_invalid_depth_or_boundary_before_writes(harness, hole):
+    spec = base_spec(holes=[{"id": "H", "position_mm": [10, 10, 0], "diameter_mm": 6, **hole}])
+    result, record = run(spec, harness)
+    assert result["status"] == "error" and not record["part"] and not record["holes"]
+
+
+def test_missing_axis_never_degrades_to_independent_cuts(harness, monkeypatch):
+    model = _mock_native_model(monkeypatch, [])
+    model.GetBodies2 = lambda *_: []
+    spec = _pattern_spec()
+    spec["holes"][0].update(position_mm=[50, 30, 0], pattern={"type": "circular", "count": 4, "radius": 10})
+    result = build_from_spec.build_from_spec(model, spec)
+    assert result["status"] == "error"
+    assert "axis_name" in result["errors"][0]
+    assert not harness["holes"]
+
+
+def test_documented_flange_spec_reaches_native_pattern_and_verifies_brep(harness):
+    """从完整 JSON 贯穿校验、母孔、原生选择和 B-Rep，不替换阵列或回读函数。"""
+    import math
+    from scripts.design_spec import validate_design_spec
+
+    validation = validate_design_spec({
+        "base": {"type": "cylinder", "diameter": 100, "height": 10},
+        "holes": [{"id": "bolt", "type": "through", "diameter": 6, "position": [0, 0],
+                   "pattern": {"type": "circular", "count": 6, "radius": 35}}],
+        "verify": {"hole_count": 6},
+    })
+    assert validation["status"] == "ok"
+    model = FakeModel()
+    selection = []
+
+    def cylinder(x, y, radius, internal):
+        surface = types.SimpleNamespace(IsCylinder=True, CylinderParams=[x, y, 0, 0, 0, 1, radius])
+        return types.SimpleNamespace(
+            GetSurface=lambda: surface,
+            FaceInSurfaceSense=internal,
+            GetArea=lambda: math.tau * radius * .01,
+            GetLoopCount=2, GetEdgeCount=2,
+            Select4=lambda append, data: selection.append(("axis", append, data.Mark)) is None,
+        )
+
+    faces = [cylinder(0, 0, .05, False), cylinder(.035, 0, .003, True)]
+
+    def native(count, angle, flip, name, geometry, equal, vary):
+        assert count == 6 and angle == math.tau and equal
+        for index in range(1, count):
+            theta = angle * index / count
+            faces.append(cylinder(.035 * math.cos(theta), .035 * math.sin(theta), .003, True))
+        return types.SimpleNamespace(Name="CircularPattern1")
+
+    model.GetBodies2 = lambda *_: [types.SimpleNamespace(GetFaces=lambda: faces)]
+    model.GetPartBox = lambda *_: [-.05, -.05, 0, .05, .05, .01]
+    model.SelectionManager = types.SimpleNamespace(CreateSelectData=lambda: types.SimpleNamespace(Mark=0))
+    model.FeatureManager = types.SimpleNamespace(FeatureCircularPattern4=native)
+    model.FeatureByName = lambda name: types.SimpleNamespace(
+        GetDefinition=lambda: types.SimpleNamespace(GetEndCondition=lambda forward: 1),
+        Select2=lambda append, mark: selection.append(("seed", append, mark)) is None,
+    )
+    result = build_from_spec.build_from_spec(model, validation["normalized"])
+    assert result["status"] == "ok", result
+    assert result["verification"]["status"] == "pass"
+    assert result["hole_count_created"] == 6
+    assert selection == [("seed", False, 4), ("axis", True, 1)]
+    assert len(harness["holes"]) == 1

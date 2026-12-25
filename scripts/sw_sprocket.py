@@ -64,7 +64,6 @@ def create_approximate_sprocket(model, spec: SprocketSpec, plane_name: str = "Fr
     feature = extrude_boss(model, sketch_name, float(spec.thickness_mm) / 1000.0)
     if feature is None:
         raise RuntimeError("近似链轮轮廓拉伸失败")
-    feature.Name = f"ApproxSprocket_z{spec.teeth}"
     model.ForceRebuild3(False)
     bodies = tuple(get_com_member(model, "GetBodies2", 0, False) or ())
     if len(bodies) != 1:

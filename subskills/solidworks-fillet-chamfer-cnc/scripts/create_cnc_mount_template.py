@@ -32,7 +32,8 @@ from cnc_strategy import (  # noqa: E402
 from sw_appearance import set_document_appearance  # noqa: E402
 from sw_connect import create_empty_dispatch_variant, get_com_member, mm  # noqa: E402
 from sw_export import export_to_step  # noqa: E402
-from sw_part import sketch_slot  # noqa: E402
+from sw_part import sketch, sketch_slot, extrude_boss, extrude_cut  # noqa: E402
+from sw_sketch_quality import fully_define_sketch, inspect_model_sketches  # noqa: E402
 from sw_review import run_review  # noqa: E402
 from sw_session import SolidWorksSession  # noqa: E402
 
@@ -78,75 +79,44 @@ def select_plane(model, aliases: tuple[str, ...]) -> None:
     raise RuntimeError(f"无法选择基准面: {aliases}")
 
 
-def current_sketch_name(model, fallback: str) -> str:
-    """@brief 读取当前草图名称。"""
-    active = model.SketchManager.ActiveSketch
-    return active.Name if active else fallback
-
-
-def offset_front_plane(model, name: str, z_mm: float) -> str:
-    """@brief 创建平行前视基准面的偏置面。"""
-    if model.FeatureByName(name):
-        return name
-    select_plane(model, ("Front Plane", "前视基准面"))
-    plane = assert_feature(
-        model.FeatureManager.InsertRefPlane(8, mm(z_mm), 0, 0, 0, 0), name
-    )
-    plane.Name = name
+def native_name(feature) -> str:
+    """Read the localized name assigned by the feature tree."""
+    name = str(get_com_member(feature, "Name") or "")
+    if not name.strip():
+        raise RuntimeError("无法回读特征树中的原生名称")
     return name
 
 
-def select_sketch(model, name: str) -> None:
-    """@brief 按名称选择草图。"""
-    clear(model)
-    selected = model.Extension.SelectByID2(
-        name, "SKETCH", 0, 0, 0, False, 0, create_empty_dispatch_variant(), 0
-    )
-    if not selected:
-        raise RuntimeError(f"无法选择草图: {name}")
+def offset_front_plane(model, z_mm: float) -> str:
+    """Create a reference plane and use its actual tree name in later steps."""
+    select_plane(model, ("Front Plane", "前视基准面"))
+    plane = assert_feature(model.FeatureManager.InsertRefPlane(8, mm(z_mm), 0, 0, 0, 0), "偏置基准面")
+    return native_name(plane)
 
 
-def extrude_boss(model, name: str, depth_mm: float, label: str):
-    """@brief 创建并命名凸台拉伸。"""
-    select_sketch(model, name)
-    feature = assert_feature(
-        model.FeatureManager.FeatureExtrusion3(
-            True, False, False, 0, 0, mm(depth_mm), 0,
-            False, False, False, False, 0, 0,
-            False, False, False, False,
-            True, False, True, 0, 0, False,
-        ),
-        label,
-    )
-    feature.Name = label
-    return feature
+def checked_profile(model, plane, draw, depth_mm, *, remove=False):
+    """Solve while editing. A rejected sketch must not be consumed."""
+    with sketch(model, plane) as ref:
+        draw()
+        quality = fully_define_sketch(model)
+        if quality.get("status") != "pass":
+            raise RuntimeError(f"草图未通过验收: {ref}")
+    build = extrude_cut if remove else extrude_boss
+    feature = assert_feature(build(model, ref, mm(depth_mm), direction=False), str(ref))
+    return native_name(feature), str(ref)
 
 
-def cut(
-    model,
-    name: str,
-    depth_mm: float,
-    label: str,
-    *,
-    through_all: bool = False,
-    total_depth_mm: float,
-):
-    """@brief 创建并命名拉伸切除。"""
-    select_sketch(model, name)
-    end_condition = 1 if through_all else 0
-    depth = mm(max(depth_mm, total_depth_mm + 4.0) if through_all else depth_mm)
-    feature = assert_feature(
-        model.FeatureManager.FeatureCut4(
-            True, False, False, end_condition, 0, depth, 0,
-            False, False, False, False, 0, 0,
-            False, False, False, False, False,
-            True, True, True, True,
-            False, 0, 0, False, False,
-        ),
-        label,
-    )
-    feature.Name = label
-    return feature
+def verify_profiles(model, features, profiles):
+    """Check each expected sketch against its real owner after the final rebuild."""
+    report = inspect_model_sketches(model)
+    rows = {item["name"]: item for item in report["sketches"]}
+    if len(set(profiles.values())) != len(profiles):
+        raise RuntimeError("草图引用重复，无法确认设计参数")
+    for role, name in profiles.items():
+        item = rows.get(name, {})
+        if item.get("status") != "pass" or features[role] not in item.get("consumed_by", []):
+            raise RuntimeError(f"重建后草图约束或所属特征未通过验证: {role} / {name}")
+    return report
 
 
 def edge_points(edge):
@@ -415,15 +385,16 @@ def apply_treatment(model, operation: dict[str, Any], params: MountParameters) -
             model.ForceRebuild3(False)
             continue
         try:
-            feature.Name = operation["name"]
             clear(model)
-            model.ForceRebuild3(False)
-            if model.FeatureByName(operation["name"]) is None:
+            if not model.ForceRebuild3(False):
+                raise RuntimeError("圆角或倒角重建失败")
+            actual_name = native_name(feature)
+            if model.FeatureByName(actual_name) is None:
                 raise RuntimeError("特征返回非空，但重建后未在特征树持久化")
         except Exception as exc:
             clear(model)
             raise RuntimeError(
-                f"{operation['name']} 已返回特征对象，但命名或重建回读失败；"
+                f"{operation['name']} 已返回特征对象，但重建或名称回读失败；"
                 "禁止继续尝试其他尺寸"
             ) from exc
         attempts.append(
@@ -436,6 +407,7 @@ def apply_treatment(model, operation: dict[str, Any], params: MountParameters) -
         print(f"OK: {operation['name']} -> {value_mm:g} mm")
         return {
             "name": operation["name"],
+            "feature_name": actual_name,
             "status": "pass" if value_mm == operation["requested_value_mm"] else "degraded",
             "requested_value_mm": operation["requested_value_mm"],
             "actual_value_mm": value_mm,
@@ -482,7 +454,8 @@ def create_centered_slot(
 
 def collect_feature_evidence(model, expected_names: list[str]) -> dict[str, Any]:
     """@brief 重建后回读顶层特征树并核对关键特征持久化。"""
-    model.ForceRebuild3(False)
+    if not model.ForceRebuild3(False):
+        raise RuntimeError("重建失败，停止交付")
     features = []
     feature = get_com_member(model, "FirstFeature")
     guard = 0
@@ -521,134 +494,67 @@ def build_model(
     operation_plan = build_operation_plan(params, failure_policy)
     operations_by_name = {item["name"]: item for item in operation_plan}
     treatment_evidence = []
-    expected_features = ["Base", "Boss"]
+    features, profiles = {}, {}
 
     session = SolidWorksSession(visible=True)
-    try:
-        session.close(title=part.name)
-    except Exception:
-        pass
+    for doc in get_com_member(session.sw, "GetDocuments") or ():
+        title = str(get_com_member(doc, "GetTitle")).casefold()
+        if title in {part.name.casefold(), part.stem.casefold()}:
+            raise RuntimeError("同名零件已打开，请更换输出名称")
     model = session.new_part()
+    manager = model.SketchManager
 
-    select_plane(model, ("Front Plane", "前视基准面"))
-    model.SketchManager.InsertSketch(True)
-    base_sketch = current_sketch_name(model, "Sketch_Base")
-    model.SketchManager.CreateCenterRectangle(
-        0, 0, 0, mm(params.length / 2.0), mm(params.width / 2.0), 0
-    )
-    model.SketchManager.InsertSketch(True)
-    extrude_boss(model, base_sketch, params.thickness, "Base")
-    offset_front_plane(model, "Plane_Base_Top", params.thickness)
+    def profile(role, plane, draw, depth, *, remove=True):
+        features[role], profiles[role] = checked_profile(model, plane, draw, depth, remove=remove)
 
-    clear(model)
-    model.Extension.SelectByID2(
-        "Plane_Base_Top", "PLANE", 0, 0, 0, False, 0, create_empty_dispatch_variant(), 0
-    )
-    model.SketchManager.InsertSketch(True)
-    boss_sketch = current_sketch_name(model, "Sketch_Boss")
-    model.SketchManager.CreateCenterRectangle(
-        0, 0, 0, mm(params.boss_length / 2.0), mm(params.boss_width / 2.0), 0
-    )
-    model.SketchManager.InsertSketch(True)
-    extrude_boss(model, boss_sketch, params.boss_height, "Boss")
+    def treatment(operation):
+        evidence = apply_treatment(model, operation, params)
+        treatment_evidence.append(evidence)
+        features[operation["name"]] = evidence["feature_name"]
 
-    for name in (
-        "Fillet_Base_Corners",
-        "Fillet_Boss_Corners",
-        "Chamfer_Top_Outer",
-        "Chamfer_Bottom_Outer",
-        "Chamfer_Boss_Top",
-    ):
-        operation = operations_by_name.get(name)
-        if operation:
-            treatment_evidence.append(apply_treatment(model, operation, params))
-            expected_features.append(name)
+    def rectangle(length, width, center=0.0):
+        if manager.CreateCenterRectangle(mm(center), 0, 0, mm(center + length / 2), mm(width / 2), 0) is None:
+            raise RuntimeError("创建矩形轮廓失败")
 
-    clear(model)
-    model.Extension.SelectByID2(
-        "Plane_Base_Top", "PLANE", 0, 0, 0, False, 0, create_empty_dispatch_variant(), 0
-    )
-    model.SketchManager.InsertSketch(True)
-    pocket_sketch = current_sketch_name(model, "Sketch_Pockets")
-    for center_x in (-params.pocket_center_x, params.pocket_center_x):
-        if params.pocket_shape == "rounded_slot":
-            create_centered_slot(
-                model, center_x, 0.0, params.pocket_length, params.pocket_width
-            )
-        else:
-            model.SketchManager.CreateCenterRectangle(
-                mm(center_x),
-                0,
-                0,
-                mm(center_x + params.pocket_length / 2.0),
-                mm(params.pocket_width / 2.0),
-                0,
-            )
-    model.SketchManager.InsertSketch(True)
-    cut(
-        model,
-        pocket_sketch,
-        params.pocket_depth,
-        "Lightening_Pockets",
-        total_depth_mm=params.thickness + params.boss_height,
-    )
-    expected_features.append("Lightening_Pockets")
+    profile("Base", "Front Plane", lambda: rectangle(params.length, params.width),
+            params.thickness, remove=False)
+    top = offset_front_plane(model, params.thickness)
+    profile("Boss", top, lambda: rectangle(params.boss_length, params.boss_width),
+            params.boss_height, remove=False)
 
+    for role in ("Fillet_Base_Corners", "Fillet_Boss_Corners", "Chamfer_Top_Outer",
+                 "Chamfer_Bottom_Outer", "Chamfer_Boss_Top"):
+        if role in operations_by_name:
+            treatment(operations_by_name[role])
+
+    def pockets():
+        for center in (-params.pocket_center_x, params.pocket_center_x):
+            if params.pocket_shape == "rounded_slot":
+                create_centered_slot(model, center, 0.0, params.pocket_length, params.pocket_width)
+            else:
+                rectangle(params.pocket_length, params.pocket_width, center)
+
+    profile("Lightening_Pockets", top, pockets, params.pocket_depth)
     positions = parameter_positions(params)
-    hole_jobs = [
-        ("Sketch_Mount_Holes", params.mount_hole_diameter / 2.0, positions["mount"], params.thickness, True, "Mount_Holes"),
-        ("Sketch_Counterbores", params.counterbore_diameter / 2.0, positions["mount"], params.counterbore_depth, False, "Counterbores"),
-        ("Sketch_Dowels", params.dowel_hole_diameter / 2.0, positions["dowel"], params.thickness, True, "Dowel_Holes"),
-    ]
-    for sketch_label, radius, hole_positions, depth, through_all, label in hole_jobs:
-        clear(model)
-        model.Extension.SelectByID2(
-            "Plane_Base_Top", "PLANE", 0, 0, 0, False, 0, create_empty_dispatch_variant(), 0
-        )
-        model.SketchManager.InsertSketch(True)
-        name = current_sketch_name(model, sketch_label)
-        for x, y in hole_positions:
-            model.SketchManager.CreateCircleByRadius(mm(x), mm(y), 0, mm(radius))
-        model.SketchManager.InsertSketch(True)
-        cut(
-            model,
-            name,
-            depth,
-            label,
-            through_all=through_all,
-            total_depth_mm=params.thickness + params.boss_height,
-        )
-        expected_features.append(label)
 
-    boss_top_plane = offset_front_plane(
-        model, "Plane_Boss_Top", params.thickness + params.boss_height
-    )
-    clear(model)
-    model.Extension.SelectByID2(
-        boss_top_plane, "PLANE", 0, 0, 0, False, 0, create_empty_dispatch_variant(), 0
-    )
-    model.SketchManager.InsertSketch(True)
-    slot_sketch = current_sketch_name(model, "Sketch_Center_Slot")
-    create_centered_slot(model, 0.0, 0.0, params.slot_length, params.slot_width)
-    model.SketchManager.InsertSketch(True)
-    cut(
-        model,
-        slot_sketch,
-        params.thickness + params.boss_height,
-        "Center_Slot",
-        through_all=True,
-        total_depth_mm=params.thickness + params.boss_height,
-    )
-    expected_features.append("Center_Slot")
+    def circles(points, diameter):
+        for x, y in points:
+            if manager.CreateCircleByRadius(mm(x), mm(y), 0, mm(diameter / 2)) is None:
+                raise RuntimeError("创建孔轮廓失败")
 
-    hole_operation = operations_by_name.get("Chamfer_Hole_Mouths")
-    if hole_operation:
-        treatment_evidence.append(apply_treatment(model, hole_operation, params))
-        expected_features.append("Chamfer_Hole_Mouths")
+    profile("Mount_Holes", top, lambda: circles(positions["mount"], params.mount_hole_diameter), 0)
+    profile("Counterbores", top, lambda: circles(positions["mount"], params.counterbore_diameter),
+            params.counterbore_depth)
+    profile("Dowel_Holes", top, lambda: circles(positions["dowel"], params.dowel_hole_diameter), 0)
+    boss_top = offset_front_plane(model, params.thickness + params.boss_height)
+    profile("Center_Slot", boss_top,
+            lambda: create_centered_slot(model, 0.0, 0.0, params.slot_length, params.slot_width), 0)
+    if "Chamfer_Hole_Mouths" in operations_by_name:
+        treatment(operations_by_name["Chamfer_Hole_Mouths"])
 
     set_document_appearance(model, "silver")
-    model.ForceRebuild3(False)
-    feature_evidence = collect_feature_evidence(model, expected_features)
+    feature_evidence = collect_feature_evidence(model, list(features.values()))
+    sketch_evidence = verify_profiles(model, features, profiles)
     if feature_evidence["missing_names"]:
         raise RuntimeError(
             "重建后关键特征缺失，停止交付: " + ", ".join(feature_evidence["missing_names"])
@@ -660,6 +566,9 @@ def build_model(
     payload.update(
         {
             "treatment_evidence": treatment_evidence,
+            "feature_map": features,
+            "sketch_map": profiles,
+            "sketch_evidence": sketch_evidence,
             "feature_evidence": feature_evidence,
             "outputs": {"part": str(part), "step": str(step)},
         }

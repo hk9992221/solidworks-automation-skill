@@ -1,7 +1,7 @@
 ---
 name: solidworks-automation
 description: "SolidWorks CAD 自动化技能，优先覆盖经验证的零件、孔槽、装配、工程图、导出和交付复核；所有能力等级以 capabilities.yaml 为准，未验证能力必须走人工复核。"
-metadata: { "openclaw": { "homepage": "https://github.com/wzyn20051216/solidworks-automation-skill", "os": ["win32"], "requires": { "anyBins": ["python", "py"] } } }
+metadata: { "openclaw": { "homepage": "https://github.com/hk9992221/solidworks-automation-skill", "os": ["win32"], "requires": { "anyBins": ["python", "py"] } } }
 ---
 
 # SolidWorks 自动化技能
@@ -105,6 +105,15 @@ with SolidWorksSession(version=2026) as session:
 
 模型交付要回读草图的约束状态、尺寸与关系，禁止批量 Fix 代替设计参数；保存重开后验证草图被目标特征消费、关键尺寸可改且孔位保持正确。基础圆/矩形可用 `fully_define_sketch()`；复杂草图应明确设计尺寸和关系，再用 `inspect_model_sketches()` 验收，缺证据时保留人工复核。
 
+### 原生特征与可编辑草图
+
+执行前阅读 [参数化建模约定](references/native-parametric-modeling.md)。
+
+- 保留 SolidWorks 生成的特征名和草图名。业务标签只写入返回证据中的 `semantic_id`。后续编辑、阵列和工程图使用实际回读的名称。用户明确要求重命名时才开启普通孔工具的 `rename_features`。
+- 先确定基准、边距、孔距和应随尺寸变化的几何关系。坐标仅用于初始放置，优先用驱动尺寸及重合、同心、水平、垂直、对称等关系表达设计意图。只有用户明确要求草稿时才可关闭 `fully_define`。未通过检查时保留现场并报告，不得关闭检查后重试。
+- 用户要求异型孔、异形孔向导、Hole Wizard 或原生标准孔时，优先调用 `solidworks_create_hole_wizard`。核对本机标准、紧固件和规格。禁止将普通切除或真实 Thread 当作原生异型孔交付。向导失败可能留下特征，先检查现有模型，禁止自动重试或保存。
+- 等距、矩形和整周分布的普通通孔或盲孔优先按设计规格建母孔及原生阵列。异型孔的多点定位是同一向导特征下的多个孔位。两种方式需分别验证数量、位置和驱动方式。
+
 会话上下文只清理本轮登记的文档和确认归属的空实例；达到文档预算时先处理本轮文件。执行标记失败、重建失败、未知检查结果或人工复核尚未完成时，不得宣称任务完成。远程 MCP 通过 `artifact_refs` 取回 PNG 或原始文件并核对 SHA-256，规则见 `mcp-server/README.md`。
 
 ## 核心工作流
@@ -124,6 +133,7 @@ with SolidWorksSession(version=2026) as session:
 | 外观与材质 | `scripts/sw_appearance.py` | `references/appearance.md` |
 | 零件建模（草图+特征） | `scripts/sw_part.py` | `references/part-modeling.md` |
 | 标准外啮合直齿轮实体 | `scripts/sw_gear.py` | `references/gears.md` |
+| 原生 ISO 异型孔向导（试用） | `scripts/sw_hole_wizard.py` | `references/native-parametric-modeling.md` |
 | 盲孔/沉孔/沉头孔/半圆端槽与孔位验收 | `scripts/sw_hole_features.py`、`scripts/sw_review.py` | `references/complex-hole-features.md`、`references/review.md` |
 | 自然语言到参数化设计计划 / VibeCAD | `subskills/solidworks-vibecad/scripts/plan_from_brief.py` | `subskills/solidworks-vibecad/SKILL.md`、`subskills/solidworks-vibecad/README.md` |
 | 多圆角/倒角 CNC 机加工件 | `subskills/solidworks-fillet-chamfer-cnc/scripts/create_cnc_mount_template.py`；高级圆角用 `verify_advanced_fillets.py` | `subskills/solidworks-fillet-chamfer-cnc/SKILL.md`、`subskills/solidworks-fillet-chamfer-cnc/references/cnc-fillet-chamfer-lessons.md` |
@@ -180,7 +190,7 @@ from sw_connect import connect_solidworks, mm, deg, new_document
 5. 原生 SolidWorks 路线优先用 `SolidWorksSession()` 管理连接、打开、新建、保存、导出；需要底层控制时再组合 `sw_connect.py`、`sw_part.py` 等函数。
 6. 当用户需求偏自然语言、参数不完整或需要“行业知识库 + 提示词模板 + 参数化设计计划”时，先读取 `subskills/solidworks-vibecad/SKILL.md`，生成 `design_plan.json` 和执行摘要。
 7. 圆角/倒角很多的 CNC 件、安装座、连接块、支架，先读取 `subskills/solidworks-fillet-chamfer-cnc/SKILL.md`，按“基础体 -> 外轮廓圆角/倒角 -> 孔槽切除 -> 孔口倒角 -> 审查”的稳定顺序执行。
-8. 螺丝孔、螺纹孔、攻牙孔、M3/M4/M5/M6/M8 盲孔或贯穿孔任务，先读取 `subskills/solidworks-threaded-holes/SKILL.md`；默认按“参数/孔位校验 -> 攻丝底孔 -> Metric Tap 真实 Thread -> CosmeticThread/证据螺旋线降级 -> 孔口倒角 -> 重建后特征证据 -> 属性和审查”的稳定路线执行。Hole Wizard、外螺纹、英制/管螺纹和现有零件改孔仍按 pilot 处理。
+8. 螺丝孔、螺纹孔、攻牙孔、M3/M4/M5/M6/M8 盲孔或贯穿孔任务，先读取 `subskills/solidworks-threaded-holes/SKILL.md`；需要原生向导时按上文执行。要求真实螺旋牙型时按“参数/孔位校验 -> 攻丝底孔 -> Metric Tap 真实 Thread -> CosmeticThread/证据螺旋线降级 -> 孔口倒角 -> 重建后特征证据 -> 属性和审查”的稳定路线执行。Hole Wizard、外螺纹、英制/管螺纹和现有零件改孔仍按 pilot 处理。
 
 **齿轮路由门禁：** 当用户说“画/建模/生成齿轮”时，先读取 `references/gears.md`，不得把实体齿轮需求替换成 Gear Mate。只有标准外啮合直齿轮且已知模数、齿数、压力角、齿宽和轴孔时，才使用 `scripts/sw_gear.py`；制造任务不得臆造参数，仅做视觉 demo 时可显式声明默认值。斜齿、锥齿、内齿、齿条、蜗轮蜗杆、变位或生产级修形/侧隙必须转专用路线或人工复核，不强套标准直齿轮脚本。“齿轮联动/传动/配合”才路由到 `sw_assembly.add_gear_mate_by_cylinders()`。
 
@@ -200,7 +210,7 @@ from sw_connect import connect_solidworks, mm, deg, new_document
 - 120×80 板（4 孔 + 槽）改厚度：就地改尺寸 0.44s；删一个孔并从保留草图重切 1.6s；整件重建 23.4s，且多 1 个文档、多约 555MB 私有内存。
 - 2 组件、3 配合的小装配体改组件厚度：上下文修改保持 3 个文档不变、内存 +22MB、3/3 配合保留；关闭装配体再单开零件路线约 7s，组件文档仍驻留。
 - 装配体组件不计入 `SW_MAX_DOCUMENTS` 预算；预算只约束顶层项目文档。资源紧张时先调用 `solidworks_health_check(start_solidworks=true)` 查看 `documents` 与 `process_memory_mb`，再关闭不再使用的顶层项目。
-- 孔的定位圆由孔工具创建时通常没有驱动尺寸；改孔径优先“删孔特征 + 复用孔草图重切”，不要为此整件重建。
+- 修改普通孔径或位置前回读所属草图及对应驱动尺寸，优先修改参数并重建。原生向导孔应编辑向导规格。旧模型缺少驱动参数时先检查父子依赖和可用约束，禁止直接删除已有孔。
 
 
 ### 机械图纸默认底线
