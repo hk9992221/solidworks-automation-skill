@@ -2,7 +2,7 @@
 
 > **hk9992221 的参数化建模 Fork** · [安装、异型孔示例、SW2024 实测与复验方法](references/native-parametric-modeling.md)
 >
-> 普通开孔保留原生名称，默认检查尺寸驱动和完全定义状态。支持原生 ISO 异型孔向导和[双面多段高级孔](references/advanced-hole.md)试用接口，也可按设计规格创建规则孔阵列。公制直攻丝默认按孔位切出原生实体螺纹，切削失败时停止。请从本仓库源码安装。下方上游发行包、徽章及历史真机记录均未覆盖本次修改。
+> 普通开孔保留原生名称，默认检查尺寸驱动和完全定义状态。支持原生多标准异型孔向导和[双面多段高级孔](references/advanced-hole.md)试用接口，也可按设计规格创建规则孔阵列。可选 GB、ISO、DIN、JIS、ANSI 公制和 KS 的部分孔型。直攻丝默认使用原生装饰螺纹线。交互任务开始时询问一次，要求切出实体牙型时传 `thread_representation="modeled"`。脚本从旧版升级后如需保留实体牙型，必须显式传参。请从本仓库源码安装。下方上游发行包、徽章及历史真机记录均未覆盖本次修改。
 
 **AI Skill + MCP toolkit for reliable desktop CAD automation.**
 

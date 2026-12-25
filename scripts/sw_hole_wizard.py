@@ -1,4 +1,4 @@
-"""Native ISO Hole Wizard pilot for a single planar face of a single solid part.
+"""Native metric Hole Wizard pilot for a single planar face of a single solid part.
 
 SW API Help: Create Hole Wizard Feature Data Object and Hole Wizard Feature
 (VBA), Get and Add Sketch Points in Hole Wizard Feature (VB.NET),
@@ -9,22 +9,23 @@ from __future__ import annotations
 import math
 
 try:
+    from .sw_hole_standards import STANDARD_IDS, fastener_id, metric_nominal_mm
     from .sw_connect import create_empty_dispatch_variant, get_com_member as read
     from .sw_sketch_quality import fully_define_sketch, inspect_sketch
 except ImportError:
+    from sw_hole_standards import STANDARD_IDS, fastener_id, metric_nominal_mm
     from sw_connect import create_empty_dispatch_variant, get_com_member as read
     from sw_sketch_quality import fully_define_sketch, inspect_sketch
 
 
-# swWzdGeneralHoleTypes_e, swWzdHoleStandardFastenerTypes_e, concrete
-# swWzdHoleTypes_e returned by the database for blind and through-all holes.
-_ISO = 8
+# General kind and concrete swWzdHoleTypes_e for blind and through holes.
+# "tap_drill" is internal to the explicit physical-thread route.
 _KINDS = {
-    "counterbore": (0, 139, range(10, 14), range(14, 22)),   # ISOSocketHeadCap
-    "countersink": (1, 140, {24, 43}, {29, 30, 44, 45}),    # ISOSocketCTSKFlatHead
-    "clearance": (2, 144, {22, 23}, {25, 26, 27, 28}),      # ISOScrewClearances
-    # Native ISO tap drill plus separate physical Metric Tap cuts.
-    "tapped": (2, 145, {22, 23}, {25, 26, 27, 28}),
+    "counterbore": (0, range(10, 14), range(14, 22)),
+    "countersink": (1, {24, 43}, {29, 30, 44, 45}),
+    "clearance": (2, {22, 23}, {25, 26, 27, 28}),
+    "tap_drill": (2, {22, 23}, {25, 26, 27, 28}),
+    "tapped": (4, {31, 32, 46, 47}, {33, 34, 35, 36, *range(48, 52)}),
 }
 _TOL_M = 1e-6
 
@@ -75,9 +76,10 @@ def _positions(positions_mm):
     return points
 
 
-def _check_spec(data, kind, size, end, *, catalog=None):
+def _check_spec(data, kind, size, end, *, standard="ISO", catalog=None):
     """Detect rejected sizes, substituted standards and wrong end conditions."""
-    _, fastener, blind_types, through_types = _KINDS[kind]
+    _, blind_types, through_types = _KINDS[kind]
+    fastener = fastener_id(standard, kind)
     values = {key: int(read(data, key)) for key in ("Standard2", "FastenerType2", "EndCondition", "Type")}
     values["FastenerSize"] = str(read(data, "FastenerSize")).strip()
     # SW2024 may expose the numeric type only on InitializeHole, returning
@@ -88,12 +90,19 @@ def _check_spec(data, kind, size, end, *, catalog=None):
     except Exception:
         values["FastenerType"] = ""
     matched = values["FastenerType2"] == fastener
-    if kind == "tapped" and not values["FastenerType"]:
-        raise RuntimeError("本机 ISO 孔库未返回攻丝底孔类型，请核对精确规格名")
+    # InitializeHole describes a plain tap. HoleWizard5 creates the requested
+    # variant with a cosmetic thread (46/47 blind, 48..51 through).
+    if kind in ("tapped", "tap_drill"):
+        if not values["FastenerType"]:
+            raise RuntimeError(f"本机 {standard} 孔库未返回攻丝类型，请核对精确规格名")
+    if kind == "tapped":
+        if catalog is not None and (values["Type"] not in (range(48, 52) if end else (46, 47))
+                                    or values["FastenerType"] != catalog["FastenerType"]):
+            raise RuntimeError("未能核对原生攻丝孔规格及装饰螺纹")
     if catalog is not None and values["FastenerType2"] == -1:
-        matched = (catalog["FastenerType2"] == fastener and catalog["Type"] == values["Type"]
+        matched = (catalog["FastenerType2"] == fastener and (kind == "tapped" or catalog["Type"] == values["Type"])
                    and bool(values["FastenerType"]) and values["FastenerType"] == catalog["FastenerType"])
-    if (values["Standard2"] != _ISO or not matched
+    if (values["Standard2"] != STANDARD_IDS[standard] or not matched
             or values["FastenerSize"].casefold() != size.casefold()
             or values["EndCondition"] != end
             or values["Type"] not in (through_types if end else blind_types)):
@@ -104,14 +113,21 @@ def _check_spec(data, kind, size, end, *, catalog=None):
 def _measure(data, kind, depth, thread_depth):
     """Use the properties valid for this concrete hole type. Lengths are in metres."""
     through = depth is None
-    main = "ThruHoleDiameter" if through else "HoleDiameter"
+    diameter = "TapDrillDiameter" if kind == "tapped" else "HoleDiameter"
+    main = ("Thru" if through else "") + diameter
     fields = [main]
     if kind == "counterbore":
         fields.extend(("CounterBoreDiameter", "CounterBoreDepth"))
     if kind == "countersink":
         fields.extend(("CounterSinkDiameter", "CounterSinkAngle"))
+    if kind == "tapped":
+        if int(read(data, "ThreadEndCondition")) != int(through):
+            raise RuntimeError("螺纹终止条件不符")
+        fields.append("ThreadDiameter")
     if not through:
-        fields.append("HoleDepth")
+        fields.append("TapDrillDepth" if kind == "tapped" else "HoleDepth")
+    if kind == "tapped" and thread_depth is not None:
+        fields.append("ThreadDepth")
     measured = {}
     for key in fields:
         value = _positive(float(read(data, key)), key)
@@ -121,13 +137,29 @@ def _measure(data, kind, depth, thread_depth):
             measured[key + "_deg"] = math.degrees(value)
         else:
             measured[key + "_mm"] = value * 1000
-        if key == "HoleDepth" and abs(value - depth / 1000) > _TOL_M:
-            raise RuntimeError(f"底孔深度不符，实际 {value * 1000} mm")
-    if kind == "tapped":
+        if key in {"HoleDepth", "TapDrillDepth", "ThreadDepth"}:
+            expected = thread_depth if key == "ThreadDepth" else depth
+            if abs(value - expected / 1000) > _TOL_M:
+                raise RuntimeError(f"{key} 深度不符，实际 {value * 1000} mm")
+    if kind == "tapped" and measured[main + "_mm"] >= measured["ThreadDiameter_mm"]:
+        raise RuntimeError("攻丝底孔直径必须小于螺纹公称直径")
+    if kind == "tap_drill":
         measured[main.replace("Hole", "TapDrill") + "_mm"] = measured.pop(main + "_mm")
         if not through:
             measured["TapDrillDepth_mm"] = measured.pop("HoleDepth_mm")
     return measured
+
+
+def _create_tap(manager, standard, size, end, depth, thread_depth):
+    # IFeatureManager.HoleWizard5, Pipe/Straight Tap Holes, values 1..12.
+    # Value1 is thread depth, 7 requests a cosmetic thread with callout,
+    # 8 controls thread termination independently of the drill end.
+    generic = _KINDS["tapped"][0]
+    fastener = fastener_id(standard, "tapped")
+    values = (thread_depth / 1000 if thread_depth is not None else -1, -1, -1, -1, -1, -1,
+              1, end, -1, -1, -1, -1)
+    return manager.HoleWizard5(generic, STANDARD_IDS[standard], fastener, size, end, -1, depth / 1000 if depth else -1, -1,
+                               *values, "", False, True, True, False, False, False)
 
 
 def _thread_api():
@@ -184,6 +216,22 @@ def _feature_type(feature):
     """Instant3D can mask the underlying feature type with ICE."""
     kind = read(feature, "GetTypeName2")
     return read(feature, "GetTypeName") if kind == "ICE" else kind
+
+
+def _cosmetic_threads(feature, expected):
+    """Verify the actual annotations on this hole, excluding unrelated part threads."""
+    names = []
+    child = read(feature, "GetFirstSubFeature")
+    while child is not None:
+        if _feature_type(child) == "CosmeticThread":
+            name = read(child, "Name")
+            if not name or name in names or read(child, "IsSuppressed") is not False:
+                raise RuntimeError("装饰螺纹线被压缩、名称重复或无法核实")
+            names.append(name)
+        child = read(child, "GetNextSubFeature")
+    if len(names) != expected:
+        raise RuntimeError(f"装饰螺纹线数量不符，预期 {expected}，实际 {len(names)}")
+    return names
 
 
 def _location_feature(feature):
@@ -279,7 +327,8 @@ def _dimension_locations(model, location, points, *, correct_seed=None):
 
 
 def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
-                       end_condition="through_all", depth_mm=None, thread_depth_mm=None):
+                       end_condition="through_all", depth_mm=None, thread_depth_mm=None,
+                       thread_representation="cosmetic"):
     """Create one native HoleWzd; never rename, degrade, auto-retry or save.
 
     positions_mm contains model-space entry points on one planar face. A
@@ -289,10 +338,15 @@ def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
               "feature_name": None, "sketch_name": None, "fully_defined": False}
     selection_used = False
     try:
-        if standard != "ISO" or hole_type not in _KINDS or end_condition not in ("blind", "through_all"):
-            raise ValueError("无效的 ISO 异型孔类型或终止条件")
+        if standard not in STANDARD_IDS or hole_type not in _KINDS or hole_type == "tap_drill":
+            raise ValueError("不支持的孔标准或异型孔类型")
+        if end_condition not in ("blind", "through_all"):
+            raise ValueError("无效的终止条件")
+        if thread_representation not in ("cosmetic", "modeled"):
+            raise ValueError("thread_representation 必须为 cosmetic 或 modeled")
+        result["standard"] = standard
         if not isinstance(size, str) or not size.strip() or len(size) > 100 or "\x00" in size:
-            raise ValueError("请提供本机 ISO 孔库中的精确尺寸字符串")
+            raise ValueError("请提供本机所选孔库中的精确尺寸字符串")
         size = size.strip()
         points = _positions(positions_mm)
         end = int(end_condition == "through_all")
@@ -306,11 +360,14 @@ def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
         elif thread_depth_mm is not None:
             raise ValueError("仅盲攻丝孔接受 thread_depth_mm")
         tapped = hole_type == "tapped"
-        if tapped:
-            metric = _thread_api().resolve_metric(size)
+        modeled = tapped and thread_representation == "modeled"
+        kind = "tap_drill" if modeled else hole_type
+        metric = _thread_api().resolve_metric(size) if modeled else None
+        nominal = metric_nominal_mm(size) if tapped else None
+        if nominal is not None:
             for i, pt in enumerate(points):
-                if any(math.dist(pt, q) * 1000 <= metric["nominal_mm"] for q in points[:i]):
-                    raise ValueError("孔距不足，实体内螺纹会相交")
+                if any(math.dist(pt, q) * 1000 <= nominal + 1e-9 for q in points[:i]):
+                    raise ValueError("孔距不足，螺纹公称直径相交或相切")
         if read(model, "GetType") != 1 or len(read(model, "GetBodies2", 0, False) or ()) != 1:
             raise ValueError("异型孔试用功能仅支持单实体零件")
         if read(model.SketchManager, "ActiveSketch") is not None:
@@ -320,11 +377,11 @@ def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
         data = manager.CreateDefinition(_feature_id())
         if data is None:
             raise RuntimeError("无法创建 swFmHoleWzd 定义")
-        generic, fastener, _, _ = _KINDS[hole_type]
-        data.InitializeHole(generic, _ISO, fastener, size, end)
-        if not end:
+        generic = _KINDS[kind][0]
+        data.InitializeHole(generic, STANDARD_IDS[standard], fastener_id(standard, kind), size, end)
+        if not end and kind != "tapped":
             data.HoleDepth = depth_mm / 1000
-        result["catalog"] = _check_spec(data, hole_type, size, end)
+        result["catalog"] = _check_spec(data, kind, size, end, standard=standard)
         if hole_type == "countersink":
             # SW2024 ISO InitializeHole can return 90 degrees here, but
             # CreateFeature interprets the value as radians, cutting a 116.62° cone.
@@ -336,20 +393,23 @@ def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
             # drill. Check the resolved profile against the finished feature
             # and its cylindrical wall before attempting any thread cut.
             field = "ThruTapDrillDiameter_mm" if end else "TapDrillDiameter_mm"
-            catalog_dimensions = {field: metric["drill_mm"]}
+            catalog_dimensions = {field: metric["drill_mm"]} if modeled else {}
+            if not modeled and nominal is not None:
+                catalog_dimensions["ThreadDiameter_mm"] = nominal
         else:
-            catalog_dimensions = _measure(data, hole_type, depth_mm, thread_depth_mm)
+            catalog_dimensions = _measure(data, kind, depth_mm, thread_depth_mm)
 
         result["stage"] = "face"
         selection_used = True
         model.ClearSelection2(True)
         face = _select_face(model, points)
-        if tapped:
+        if modeled:
             normal = list(read(face, "Normal"))
             if len(normal) != 3 or not math.isclose(math.hypot(*normal), 1, abs_tol=1e-7):
                 raise RuntimeError("无法核对攻丝入口面的法向")
         result.update(stage="create", status="review_required", feature_created=None)
-        feature = manager.CreateFeature(data)
+        feature = (_create_tap(manager, standard, size, end, depth_mm, thread_depth_mm)
+                   if kind == "tapped" else manager.CreateFeature(data))
         if feature is None:
             raise RuntimeError("原生向导未返回异型孔，请核对特征树")
         result["feature_created"] = True
@@ -370,8 +430,8 @@ def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
             raise RuntimeError("退出定位草图或重建失败")
         result["stage"] = "verify"
         data = read(feature, "GetDefinition")
-        result["specification"] = _check_spec(data, hole_type, size, end, catalog=result["catalog"])
-        result["measurements"] = _measure(data, hole_type, depth_mm, thread_depth_mm)
+        result["specification"] = _check_spec(data, kind, size, end, standard=standard, catalog=result["catalog"])
+        result["measurements"] = _measure(data, kind, depth_mm, thread_depth_mm)
         if tapped:
             _check_walls(feature, points, drill_mm=result["measurements"][field])
         elif hole_type == "countersink":
@@ -389,16 +449,20 @@ def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
         if (read(feature, "Name") != result["feature_name"]
                 or read(location, "Name") != result["sketch_name"] or _feature_type(feature) != "HoleWzd"):
             raise RuntimeError("重建后异型孔或定位草图的身份变化")
-        if tapped:
+        if kind == "tapped":
+            result["cosmetic_threads"] = _cosmetic_threads(feature, len(points))
+        if modeled:
             result["stage"] = "model_thread"
             threads = _thread_api().model_threads(model, points_mm=positions_mm, outward=normal, spec=metric,
                                                   depth_mm=thread_depth_mm)
             if len(threads) != len(points):
                 raise RuntimeError("实体内螺纹数量与孔数不一致")
-            result.update(modeled_threads=threads, thread_representation="modeled")
+            result["modeled_threads"] = threads
             result["measurements"]["ThreadDiameter_mm"] = metric["nominal_mm"]
             if not end:
                 result["measurements"]["ThreadDepth_mm"] = threads[0]["depth_mm"]
+        if tapped:
+            result["thread_representation"] = thread_representation
         result.update(status="ok", stage="complete", fully_defined=True, feature_type="HoleWzd")
     except Exception as exc:
         result["error"] = str(exc)

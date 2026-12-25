@@ -86,7 +86,13 @@ def _recheck(model, wizard, request, created):
     data = read(feature, "GetDefinition")
     kind = request["hole_type"]
     end = int(request["end_condition"] == "through_all")
-    spec = wizard._check_spec(data, kind, request["size"], end, catalog=created["catalog"])
+    mode = request.get("thread_representation", "cosmetic")
+    if kind == "tapped":
+        _require(created["thread_representation"] == mode, "螺纹表达方式不符")
+        if mode == "modeled":
+            kind = "tap_drill"
+    spec = wizard._check_spec(data, kind, request["size"], end, standard=request.get("standard", "ISO"),
+                              catalog=created["catalog"])
     measured = wizard._measure(data, kind, request["depth_mm"], request["thread_depth_mm"])
     _require(spec == created["specification"] and all(
         math.isclose(value, created["measurements"][key], abs_tol=1e-6) for key, value in measured.items()),
@@ -100,6 +106,10 @@ def _recheck(model, wizard, request, created):
     if kind == "countersink":
         result["conical_walls_xy_mm_angle_deg"] = _check_cones(model, read, measured)
     if kind == "tapped":
+        names = wizard._cosmetic_threads(feature, len(points))
+        _require(set(names) == set(created["cosmetic_threads"]), "装饰螺纹线发生变化")
+        result["cosmetic_threads"] = names
+    if kind == "tap_drill":
         from scripts.sw_modeled_thread import verify_threads
         records = verify_threads(model, created["modeled_threads"])
         expected = request["thread_depth_mm"] if not end else 20.0
@@ -136,7 +146,8 @@ def run(args, directory, report):
     _require(boss is not None and model.ForceRebuild3(False), "无法创建 120 × 80 × 20 mm 安装板")
     _owned(sw, model, read)
     report["stage"] = "wizard"
-    request = dict(hole_type=args.hole_type, size=args.size.strip(),
+    request = dict(hole_type=args.hole_type, size=args.size.strip(), standard=args.standard,
+                   thread_representation=args.thread_representation,
                    positions_mm=[[x, y, 20.0] for x, y in CENTERS],
                    end_condition="blind" if args.depth_mm is not None else "through_all",
                    depth_mm=args.depth_mm, thread_depth_mm=args.thread_depth_mm)
@@ -169,7 +180,10 @@ def main():
     parser = argparse.ArgumentParser(description="SW2024/2026 原生异型孔四孔板实机复验。仅适用于空白会话。")
     parser.add_argument("--version", type=int, choices=(2024, 2026), default=2026)
     parser.add_argument("--output-dir", required=True, type=Path, help="必须为新目录")
-    parser.add_argument("--size", default="M6", help="本机 ISO 孔库的精确尺寸字符串")
+    from scripts.sw_hole_standards import STANDARD_IDS
+    parser.add_argument("--standard", choices=list(STANDARD_IDS), default="ISO")
+    parser.add_argument("--thread-representation", choices=("cosmetic", "modeled"), default="cosmetic")
+    parser.add_argument("--size", default="M6", help="本机所选孔库的精确尺寸字符串")
     parser.add_argument("--hole-type", choices=["counterbore", "clearance", "countersink", "tapped"],
                         default="counterbore")
     parser.add_argument("--depth-mm", type=float, help="盲孔深度，省略表示贯穿")

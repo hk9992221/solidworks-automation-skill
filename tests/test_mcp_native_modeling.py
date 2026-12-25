@@ -152,7 +152,7 @@ def test_wizard_does_not_fall_back_to_cut_or_retry(cad, monkeypatch, status, cre
 @pytest.mark.parametrize("extra", [
     {"depth_mm": 8}, {"thread_depth_mm": 7}, {"end_condition": "blind"},
     {"end_condition": "blind", "depth_mm": 6, "thread_depth_mm": 7},
-    {"standard": "DIN"}, {"positions_mm": [[0, 1]]}, {"positions_mm": [[0, 1, float("nan")]]},
+    {"standard": "UNKNOWN"}, {"thread_representation": "sketch"}, {"positions_mm": [[0, 1]]}, {"positions_mm": [[0, 1, float("nan")]]},
 ])
 def test_bad_wizard_arguments_fail_at_the_boundary(extra):
     args = {"hole_type": "tapped", "size": "M6", "positions_mm": [[20, 25, 0]], **extra}
@@ -210,3 +210,18 @@ def test_dimension_save_needs_whole_part_pass(cad, monkeypatch):
     monkeypatch.setattr("scripts.sw_sketch_quality.audit_model", lambda *a, **kw: {"status": "review_required"})
     result = server.solidworks_update_dimension(args)
     assert result["status"] == "review_required" and result["save_skipped"] and calls == [False, "write", False]
+
+
+@pytest.mark.parametrize("standard", ["ISO", "GB", "DIN", "JIS", "ANSI_METRIC", "KS"])
+def test_thread_choice_in_both_mcp_schemas(standard):
+    size = "M6x1.0" if standard in {"JIS", "ANSI_METRIC"} else "M6"
+    common = dict(positions_mm=[[10, 20, 20]], standard=standard)
+    for ctor, kwargs in (
+        (server.SolidWorksHoleWizardInput, dict(hole_type="tapped", size=size)),
+        (server.SolidWorksAdvancedHoleInput, dict(near_side=[
+            dict(kind="counterbore", size="M6", diameter_mm=11, depth_mm=6),
+            dict(kind="tapped", size=size, diameter_mm=5, end_condition="through_all")])),
+    ):
+        assert ctor(**common, **kwargs).thread_representation == "cosmetic"
+        explicit = ctor(**common, **kwargs, thread_representation="modeled")
+        assert explicit.thread_representation == "modeled" and explicit.standard == standard

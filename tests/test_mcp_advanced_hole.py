@@ -37,7 +37,7 @@ def test_advanced_hole_does_not_displace_other_hole_tools(query, tool):
 
 
 @pytest.mark.parametrize("change", [
-    {"standard": "DIN"}, {"positions_mm": []}, {"positions_mm": [[x * 20, 0, 0] for x in range(101)]},
+    {"standard": "UNKNOWN"}, {"thread_representation": "sketch"}, {"positions_mm": []}, {"positions_mm": [[x * 20, 0, 0] for x in range(101)]},
     {"positions_mm": [[0, 0]]}, {"positions_mm": [[0, 0, float("nan")]]}, {"positions_mm": [[True, 0, 0]]},
     {"positions_mm": [[0, 0, 0], [30, 0, 2]]}, {"positions_mm": [[0, 0, 0], [5, 0, 0]]},
     {"near_normal": [0, 0, 0]}, {"thickness_mm": 6}, {"near_side": []}, {"near_side": [THROUGH]},

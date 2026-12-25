@@ -1,4 +1,4 @@
-"""Pure preflight tests, without pywin32 or a local ISO hole database."""
+"""Pure preflight tests, without pywin32 or a local hole database."""
 import math
 
 import pytest
@@ -24,9 +24,25 @@ def test_single_side_defaults_and_independent_result():
         positions_mm=[[15., -5., 20.]], standard="ISO", near_normal=[0., 0., 1.],
         near_side=[dict(BORE, end_condition="blind", angle_deg=None),
                    dict(STRAIGHT, depth_mm=None, angle_deg=None)],
-        far_side=[], thickness_mm=None,
+        far_side=[], thickness_mm=None, thread_representation="cosmetic",
     )
     assert original == dict(BORE, size="  M6  ")
+    assert validate_advanced_hole(**spec) == spec
+
+
+def test_thread_representation_is_a_group_option():
+    spec = validate(near_side=[BORE, dict(STRAIGHT, kind="tapped", size="M6", diameter_mm=5)],
+                    thread_representation="modeled")
+    assert spec["thread_representation"] == "modeled"
+    assert validate_advanced_hole(**spec) == spec
+    with pytest.raises(ValueError, match="thread_representation"):
+        validate(near_side=[dict(BORE, thread_representation="modeled"), STRAIGHT])
+
+
+@pytest.mark.parametrize("standard", ["ISO", "GB", "DIN", "JIS", "ANSI_METRIC", "KS"])
+def test_standard_round_trips_without_substitution(standard):
+    spec = validate(standard=standard)
+    assert spec["standard"] == standard
     assert validate_advanced_hole(**spec) == spec
 
 
@@ -42,7 +58,7 @@ def test_two_sides_on_oblique_face_with_different_inner_diameters():
 
 def test_allowed_kinds_and_single_side_ends():
     cone = dict(BORE, kind="countersink", angle_deg=90)
-    tap = dict(BORE, kind="tapped", size="M6x1.0")
+    tap = dict(BORE, kind="tapped", size="M6x1.0", diameter_mm=5)
     taper = dict(tap, kind="tapered_tap", size="Rc 1/8")
     assert validate(near_side=[cone, tap])["near_side"][0]["angle_deg"] == 90
     assert validate(near_side=[taper, NEXT])["near_side"][-1]["depth_mm"] is None
@@ -60,7 +76,8 @@ def test_group_limits_and_touching_without_overlap():
 
 
 @pytest.mark.parametrize("params", [
-    dict(standard="GB"), dict(near_side=[]), dict(near_side=[BORE]), dict(far_side=None),
+    dict(thread_representation="physical"), dict(thread_representation=None), dict(thread_representation=True),
+    dict(standard="unknown"), dict(standard=[]), dict(near_side=[]), dict(near_side=[BORE]), dict(far_side=None),
     dict(near_side=[BORE] * 17), dict(near_side=[NEXT], far_side=[FAR] * 17, thickness_mm=80),
     dict(near_side=[NEXT, BORE]), dict(near_side=[STRAIGHT, STRAIGHT]),
     dict(far_side=[FAR], thickness_mm=20), dict(near_side=[BORE], far_side=[FAR], thickness_mm=20),
@@ -99,3 +116,12 @@ def test_reject_invalid_group(params):
 def test_reject_invalid_element(item):
     with pytest.raises(ValueError, match=r"near_side\[1\]"):
         validate(near_side=[BORE, item])
+
+
+def test_tap_nominal_limits_apply_before_writes_even_without_cutting_teeth():
+    tap = dict(STRAIGHT, kind="tapped", size="M6x1.0")
+    with pytest.raises(ValueError, match="底径"):
+        validate(near_side=[BORE, tap])
+    with pytest.raises(ValueError, match="重叠"):
+        validate(near_side=[dict(BORE, diameter_mm=5.2), dict(tap, diameter_mm=5)],
+                 positions_mm=[[0, 0, 20], [5.5, 0, 20]])

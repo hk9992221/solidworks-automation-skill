@@ -1,4 +1,4 @@
-"""Validate a planar ISO Advanced Hole group before accessing SOLIDWORKS.
+"""Validate a planar Advanced Hole group before accessing SOLIDWORKS.
 
 Lengths stay in millimetres. Each side is ordered from the outside in,
 with blind depths measured from the start of the corresponding element.
@@ -6,6 +6,11 @@ with blind depths measured from the start of the corresponding element.
 from __future__ import annotations
 
 import math
+
+if __package__:
+    from .sw_hole_standards import STANDARD_IDS, metric_nominal_mm
+else:
+    from sw_hole_standards import STANDARD_IDS, metric_nominal_mm
 
 
 _KINDS = ("counterbore", "countersink", "straight", "tapped", "tapered_tap")
@@ -52,7 +57,7 @@ def _element(item, field):
         raise ValueError(f"{field}.kind 必须为 {', '.join(_KINDS)} 之一")
     size = item.get("size")
     if not isinstance(size, str) or not size.strip() or "\x00" in size:
-        raise ValueError(f"{field}.size 需要本机 ISO 孔库中的规格字符串")
+        raise ValueError(f"{field}.size 需要指定标准在本机孔库中的规格字符串")
     diameter = _number(item.get("diameter_mm"), f"{field}.diameter_mm", positive=True)
     end = item.get("end_condition", "blind")
     depth = item.get("depth_mm")
@@ -99,14 +104,16 @@ def _positions(values, normal, diameter):
 
 
 def validate_advanced_hole(*, positions_mm, near_side, far_side=(), standard="ISO",
-                           near_normal=(0, 0, 1), thickness_mm=None):
+                           near_normal=(0, 0, 1), thickness_mm=None, thread_representation="cosmetic"):
     """Return a normalized, independent specification or raise ValueError.
 
     The caller must still check the local catalog, outward face orientation,
     solid boundaries and actual thickness against the selected part.
     """
-    if standard != "ISO":
-        raise ValueError("standard 仅支持 ISO")
+    if not isinstance(standard, str) or standard not in STANDARD_IDS:
+        raise ValueError(f"standard 必须为 {', '.join(STANDARD_IDS)} 之一")
+    if thread_representation not in ("cosmetic", "modeled"):
+        raise ValueError("thread_representation 必须为 cosmetic 或 modeled")
     near = _side(near_side, "near_side", 1)
     far = _side(far_side, "far_side", 0)
     elements = near + far
@@ -125,6 +132,14 @@ def validate_advanced_hole(*, positions_mm, near_side, far_side=(), standard="IS
         if blind_depth >= thickness_mm:
             raise ValueError("两侧盲段深度总和必须小于 thickness_mm")
     normal = _unit_normal(near_normal)
-    points = _positions(positions_mm, normal, max(e["diameter_mm"] for e in elements))
+    widest = max(e["diameter_mm"] for e in elements)
+    for section in elements:
+        if section["kind"] == "tapped":
+            nominal = metric_nominal_mm(section["size"])
+            if nominal is not None:
+                if section["diameter_mm"] >= nominal:
+                    raise ValueError("攻丝底径须小于螺纹公称直径")
+                widest = max(widest, math.nextafter(nominal, math.inf))
+    points = _positions(positions_mm, normal, widest)
     return dict(positions_mm=points, near_side=near, far_side=far, standard=standard,
-                near_normal=normal, thickness_mm=thickness_mm)
+                near_normal=normal, thickness_mm=thickness_mm, thread_representation=thread_representation)

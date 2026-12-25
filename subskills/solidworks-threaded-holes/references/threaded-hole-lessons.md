@@ -1,6 +1,14 @@
 # SolidWorks 螺纹孔实测经验
 
-## 2026-08-29 上游历史实测结论
+## 本版默认设置
+
+默认通过 `InsertCosmeticThread3` 在攻丝底孔入口圆边上添加原生装饰螺纹线。样件使用 `swStandardType_StandardNone`，传入公称直径以及包含规格、公差和旋向的标注。只有明确选择 `--thread-representation modeled` 时才创建 `Metric Tap` 实体切削特征。两种模式均禁止自动切换。
+
+## SolidWorks 2024 SP0.1 样件
+
+M6×1 右旋样件通过了装饰和实体两种模式的创建及重建检查。装饰模式使用原生倒角。实体切牙会打断孔口圆边，直接按边倒角可能失败。实体模式改用入口基准面上的完全定义圆草图，做 45° 内收切除，并复查锥面角和去除体积。
+
+## 2026-08-29 上游实体模式历史实测结论
 
 创建数据不完整时，`CreateFeature(ThreadFeatureData)` 可能返回 `None`。
 
@@ -20,6 +28,9 @@
 
 ## 官方 API 依据
 
+- [InsertCosmeticThread3](https://help.solidworks.com/2026/english/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IFeatureManager~InsertCosmeticThread3.html)
+- [ICosmeticThreadFeatureData](https://help.solidworks.com/2026/english/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.ICosmeticThreadFeatureData_members.html)
+- [swCosmeticEndConditions_e](https://help.solidworks.com/2024/english/api/swconst/SolidWorks.Interop.swconst~SolidWorks.Interop.swconst.swCosmeticEndConditions_e.html)
 - [Thread Features and ThreadFeatureData Objects](https://help.solidworks.com/2026/English/api/sldworksapiprogguide/Overview/Thread_Features_and_ThreadFeatureData_Objects.htm)
 - [IThreadFeatureData.Type](https://help.solidworks.com/2026/english/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IThreadFeatureData~Type.html)
 - [IThreadFeatureData.Edge](https://help.solidworks.com/2026/English/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IThreadFeatureData~Edge.html)
@@ -32,6 +43,8 @@
 |---|---|---|
 | 底孔 `FeatureCut4` | `swEndCondBlind` | 0 |
 | 底孔 `FeatureCut4` | `swEndCondThroughAll` | 1 |
+| 装饰螺纹线，盲孔或贯穿孔内的部分深度 | `swEndConditionBlind` | 0 |
+| 装饰螺纹线，整个板厚 | `swEndConditionThrough` | 2 |
 | 实体 `ThreadFeatureData` | `swThreadEndCondition_Blind` | 0 |
 | 实体 `ThreadFeatureData` | `swThreadEndCondition_Revolutions` | 1 |
 
@@ -49,11 +62,13 @@
 
 ## 特征持久化证据
 
-脚本在创建底孔后测量单实体体积，切削原生 `Metric Tap` 螺纹并重建，再测一次体积。倒角安排在两次测量之后。体积没有减少、特征类型错误、定义回读不符或重建失败都应阻断导出。
+装饰模式检查特征树中的原生 `CosmeticThread`、压缩状态、直径、终止方式和深度。创建装饰螺纹线前后测得的实体体积应保持不变，随后才创建孔口倒角。倒角后再次回读螺纹特征和定义。
+
+实体模式在创建底孔后测量单实体体积，切削原生 `Metric Tap` 螺纹并重建，再测一次体积。倒角安排在两次测量之后。体积没有减少、特征类型错误、定义回读不符或重建失败都应阻断导出。
 
 - `thread_attempts` 记录原生特征创建。
 - `thread_evidence` 保存原生特征名、类型、螺纹定义和 `removed_volume_mm3`。脚本在倒角后重新检查螺纹定义与特征树。
-- `thread_status` 只有 `real-thread-verified` 可通过。装饰螺纹、草图和自定义属性都不能作为实体牙型凭证。
+- `thread_status` 在装饰模式应为 `cosmetic-thread-verified`，实体模式应为 `real-thread-verified`。装饰螺纹、草图和自定义属性都不能作为实体牙型凭证。
 
 ## 可选调试预览
 

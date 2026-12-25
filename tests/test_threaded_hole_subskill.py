@@ -164,6 +164,54 @@ def test_through_hole_uses_through_all_end_condition(monkeypatch) -> None:
     threaded.cut_hole_from_sketch(model, "Sketch1", 16.0, "贯穿攻丝底孔", through=True)
 
     assert model.FeatureManager.cut_calls[0][3] == threaded.SW_END_COND_THROUGH_ALL
+    assert model.FeatureManager.cut_calls[0][7:13] == (False, False, False, False, 0., 0.)
+
+
+@pytest.mark.parametrize("removed,half_angle,expected_error", [
+    (1.5, 45., None), (0., 45., "体积"), (5., 45., "体积"), (1.5, 30., "锥面"),
+])
+def test_modeled_chamfer_uses_inward_draft_on_original_entry_plane(
+        monkeypatch, removed, half_angle, expected_error):
+    params = threaded.build_params(make_args(thread_representation="modeled", hole_x=5, hole_y=-4))
+    model = FakeCutModel()
+    feature = FakeTreeFeature("切除-拉伸2", "Cut")
+    surface = SimpleNamespace(IsCone=True, ConeParams2=(0.,)*7 + (math.radians(half_angle),))
+    feature.GetFaces = lambda: [SimpleNamespace(GetSurface=surface)]
+    model.ForceRebuild3 = lambda _: True
+    cuts = []
+    model.FeatureManager.FeatureCut4 = lambda *args: cuts.append(args) or feature
+    volumes = iter([1000., 1000.-removed])
+    monkeypatch.setattr(threaded, "_volume_mm3", lambda _: next(volumes))
+    monkeypatch.setattr(threaded, "select_hole_mouth_edge", lambda *a: pytest.fail("threaded edge is split"))
+    monkeypatch.setattr(threaded, "select_sketch", lambda *a: None)
+    monkeypatch.setattr(threaded, "current_sketch_name", lambda _: "草图5")
+    monkeypatch.setattr(threaded, "fully_define_sketch", lambda _: {"status": "pass"})
+    profiles = []
+    monkeypatch.setattr(threaded, "sketch_circle", lambda m, *args: profiles.append(args) or object())
+    monkeypatch.setattr(threaded, "verify_circle_profile", lambda *a: None)
+
+    def entry(m, plane, **kwargs):
+        assert plane == "基准面1"
+        return nullcontext("草图5")
+
+    monkeypatch.setattr(threaded, "sketch", entry)
+    if expected_error:
+        with pytest.raises(RuntimeError, match=expected_error):
+            threaded.cut_thread_mouth(model, params, "基准面1")
+    else:
+        chamfer, quality = threaded.cut_thread_mouth(model, params, "基准面1")
+        assert chamfer is feature and quality["status"] == "pass"
+        assert quality["sketch_name"] == "草图5" and quality["removed_volume_mm3"] == removed
+        assert quality["half_angle_deg"] == 45.
+    assert profiles[0] == pytest.approx((.005, -.004, .0031))
+    assert len(cuts) == 1 and cuts[0][3] == threaded.SW_END_COND_BLIND
+    assert cuts[0][5] == pytest.approx(.0006)
+    assert cuts[0][7:13] == (True, False, False, False, math.pi / 4, 0.)
+
+
+def test_chamfer_cannot_consume_entire_thread():
+    with pytest.raises(ValueError, match="mouth_chamfer"):
+        threaded.build_params(make_args(thread_representation="modeled", thread_depth=.6, mouth_chamfer=.6))
 
 
 def test_real_thread_uses_official_edge_mark_without_start_entity(monkeypatch) -> None:
@@ -233,14 +281,22 @@ def test_visible_helix_preserves_pitch_and_stays_inside_hole() -> None:
 
 @pytest.mark.parametrize("representation", ["metadata-only", "visible-helix", "cosmetic-thread", "real-thread"])
 def test_unverified_representations_cannot_pass(representation):
-    with pytest.raises(RuntimeError, match="实体"):
-        threaded.require_thread_representation({"representation": representation})
+    for requested in ("cosmetic", "modeled"):
+        with pytest.raises(RuntimeError):
+            threaded.require_thread_representation({"representation": representation}, requested)
 
 
 def test_default_skips_debug_sketch_and_legacy_fallback_does_not_enable_it(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["script"])
-    assert threaded.build_params(threaded.parse_args()).visible_thread_mode == "never"
+    params = threaded.build_params(threaded.parse_args())
+    assert params.thread_representation == "cosmetic" and params.visible_thread_mode == "never"
     assert threaded.build_params(make_args(visible_thread="fallback")).visible_thread_mode == "never"
+    monkeypatch.setattr(sys, "argv", ["script", "--thread-representation", "modeled"])
+    assert threaded.build_params(threaded.parse_args()).thread_representation == "modeled"
+    with pytest.raises(ValueError, match="visible-thread"):
+        threaded.build_params(make_args(visible_thread="always"))
+    with pytest.raises(ValueError, match="thread_representation"):
+        threaded.build_params(make_args(thread_representation="any"))
 
 
 def test_required_thread_setting_failure_stops_before_creation(monkeypatch):
@@ -259,7 +315,7 @@ def test_required_thread_setting_failure_stops_before_creation(monkeypatch):
 
 @pytest.mark.parametrize("through", [False, True])
 def test_rebuilt_thread_definition_and_volume_are_required(through):
-    params = threaded.build_params(make_args(through=through))
+    params = threaded.build_params(make_args(through=through, thread_representation="modeled"))
     data = SimpleNamespace(Type="Metric Tap", Size="M6x1.0", Pitch=.001, ThreadMethod=0,
                            RightHanded=True, BlindDepth=.012, EndCondition=int(through), Revolutions=16)
     feature = FakeTreeFeature("螺纹线1", "SweepThread")
@@ -273,7 +329,9 @@ def test_rebuilt_thread_definition_and_volume_are_required(through):
         with pytest.raises(RuntimeError, match="体积"):
             threaded._verify_thread(model, params, refs, removed)
     evidence = threaded._verify_thread(model, params, refs, 18.0)
-    assert threaded.require_thread_representation(evidence) == "real-thread-verified"
+    assert threaded.require_thread_representation(evidence, "modeled") == "real-thread-verified"
+    with pytest.raises(RuntimeError, match="装饰"):
+        threaded.require_thread_representation(evidence, "cosmetic")
     assert evidence["thread_depth_mm"] == params.thread_depth_mm
     data.Type = r"C:\Thread Profiles\Metric Tap.SLDLFP"
     assert threaded._verify_thread(model, params, refs, 18.0)["pitch_mm"] == 1.0
@@ -297,11 +355,14 @@ def test_template_cannot_accept_cosmetic_even_if_mapped_as_thread():
     item = threaded.collect_thread_feature_evidence(FakeTreeModel(feature), refs, 0)
     assert not item["has_real_thread"]
     with pytest.raises(RuntimeError, match="实体"):
-        threaded.require_thread_representation(item)
+        threaded.require_thread_representation(item, "modeled")
 
 
-@pytest.mark.parametrize("visible_mode", ["fallback", "always", "never"])
-def test_no_fallback_or_output_on_failed_native_thread(monkeypatch, tmp_path, visible_mode):
+@pytest.mark.parametrize("mode,visible_mode", [
+    ("modeled", "fallback"), ("modeled", "always"), ("modeled", "never"),
+    ("cosmetic", "never"), ("cosmetic", "fallback"),
+])
+def test_no_fallback_or_output_on_failed_native_thread(monkeypatch, tmp_path, mode, visible_mode):
     model = SimpleNamespace(SketchManager=SimpleNamespace(ActiveSketch=SimpleNamespace(Name="草图2")),
                             ForceRebuild3=lambda _: True)
     session = SimpleNamespace(sw=SimpleNamespace(GetDocuments=lambda: []), new_part=lambda: model)
@@ -320,10 +381,14 @@ def test_no_fallback_or_output_on_failed_native_thread(monkeypatch, tmp_path, vi
     def fail(*args):
         raise RuntimeError("missing profile")
 
-    monkeypatch.setattr(threaded, "add_real_thread_feature", fail)
+    def unexpected(*args):
+        pytest.fail("must not change the thread representation")
+
+    monkeypatch.setattr(threaded, "add_real_thread_feature", fail if mode == "modeled" else unexpected)
+    monkeypatch.setattr(threaded, "add_cosmetic_thread_feature", fail if mode == "cosmetic" else unexpected)
     with pytest.raises(RuntimeError, match="missing profile"):
-        threaded.create_threaded_hole_block(threaded.build_params(make_args(visible_thread=visible_mode)),
-                                            tmp_path, "demo")
+        params = threaded.build_params(make_args(visible_thread=visible_mode, thread_representation=mode))
+        threaded.create_threaded_hole_block(params, tmp_path, "demo")
     assert not list(tmp_path.iterdir())
 
 
@@ -350,6 +415,49 @@ def test_cosmetic_thread_is_detected_as_cut_subfeature() -> None:
     assert evidence["has_cosmetic_thread"] is True
     cosmetic_item = next(item for item in evidence["features"] if item["type"] == "CosmeticThread")
     assert cosmetic_item["parent"] == "切除-拉伸1"
+
+
+@pytest.mark.parametrize("through,requested_depth,expected_depth,end", [
+    (False, None, 12., 0), (True, None, 16., 2), (True, 10., 10., 0),
+])
+def test_cosmetic_creation_and_verification(monkeypatch, through, requested_depth, expected_depth, end):
+    params = threaded.build_params(make_args(through=through, thread_depth=requested_depth))
+    data = SimpleNamespace(EndCondition=end, Diameter=.006, BlindDepth=expected_depth/1000)
+    feature = FakeTreeFeature("装饰螺纹线1", "CosmeticThread")
+    feature.GetDefinition = lambda: data
+    feature.IsSuppressed = lambda: False
+    model = FakeTreeModel(FakeTreeFeature("切除1", "Cut", first_subfeature=feature))
+    events = []
+    model.ClearSelection2 = lambda _: events.append("clear")
+    model.FeatureManager = SimpleNamespace(InsertCosmeticThread3=lambda *args: events.append(args) or feature)
+    monkeypatch.setattr(threaded, "select_hole_mouth_edge", lambda *_: events.append("edge"))
+    created = threaded.add_cosmetic_thread_feature(model, params)
+    assert events == ["edge", (-2, "", "", .006, end, expected_depth/1000, "M6x1.0 - 6H RH"), "clear"]
+    refs = {}
+    threaded._remember(refs, "cosmetic", created)
+
+    def check(removed=0.):
+        return threaded._verify_cosmetic_thread(model, params, refs, created, removed)
+
+    evidence = check()
+    assert threaded.require_thread_representation(evidence, "cosmetic") == "cosmetic-thread-verified"
+    assert evidence["thread_depth_mm"] == expected_depth and not evidence["has_real_thread"]
+    for bad in (math.inf, math.nan, -1., 1.):
+        with pytest.raises(RuntimeError, match="体积"):
+            check(bad)
+    for attr, wrong in [("Diameter", .005), ("EndCondition", 2-end)]:
+        old = getattr(data, attr)
+        setattr(data, attr, wrong)
+        with pytest.raises(RuntimeError, match="直径"):
+            check()
+        setattr(data, attr, old)
+    if not end:
+        data.BlindDepth += .001
+        with pytest.raises(RuntimeError, match="深度"):
+            check()
+    feature.IsSuppressed = lambda: True
+    with pytest.raises(RuntimeError, match="已压缩"):
+        check()
 
 
 @pytest.mark.parametrize("basename", ["../escape", "folder/name", "bad:name", ".."])

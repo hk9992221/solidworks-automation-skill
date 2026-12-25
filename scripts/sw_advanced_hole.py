@@ -1,4 +1,4 @@
-"""Native ISO Advanced Hole feature for one planar entry face of a solid part.
+"""Native metric Advanced Hole feature for one planar entry face of a solid part.
 
 API references: IFeatureManager.AdvancedHole2, IAdvancedHoleElementData and
 Create Advanced Hole Feature Example (VBA). Public units are mm and degrees.
@@ -12,27 +12,29 @@ if __package__:
     from .advanced_hole_spec import validate_advanced_hole
     from .sw_connect import (VARIANT, create_empty_dispatch_variant, get_com_member as read,
                              pythoncom, win32com_client)
-    from .sw_hole_wizard import _feature_type, _local_points, _location_feature, _dimension_locations
+    from .sw_hole_standards import STANDARD_IDS, fastener_id
+    from .sw_hole_wizard import _feature_type, _local_points, _location_feature, _dimension_locations, _cosmetic_threads
     from .sw_sketch_quality import inspect_sketch
 else:
     from advanced_hole_spec import validate_advanced_hole
     from sw_connect import (VARIANT, create_empty_dispatch_variant, get_com_member as read,
                             pythoncom, win32com_client)
-    from sw_hole_wizard import _feature_type, _local_points, _location_feature, _dimension_locations
+    from sw_hole_standards import STANDARD_IDS, fastener_id
+    from sw_hole_wizard import _feature_type, _local_points, _location_feature, _dimension_locations, _cosmetic_threads
     from sw_sketch_quality import inspect_sketch
 
 
 # swAdvWzdGeneralHoleTypes_e is NOT swWzdGeneralHoleTypes_e.
-# The second enumerator is swWzdHoleStandardFastenerTypes_e for the ISO catalog.
 _ELEMENTS = {
-    "counterbore": (0, 139, "ICounterboreElementData"),
-    "countersink": (1, 140, "ICountersinkElementData"),
-    "straight": (2, 144, "IStraightElementData"),
-    "tapped": (3, 147, "IStraightTapElementData"),
+    "counterbore": (0, "ICounterboreElementData"),
+    "countersink": (1, "ICountersinkElementData"),
+    "straight": (2, "IStraightElementData"),
+    "tapped": (3, "IStraightTapElementData"),
 }
-_ISO = 8
 _END = {"blind": 0, "through_all": 1, "up_to_next": 11}
 _OVERRIDE = {"counterbore", "countersink"}
+# swStraightTapHoleCustomSizing_e. The physical path starts from an unannotated pilot.
+_TAP_SIZING = {"cosmetic": 1, "modeled": 0}
 _TOL_M = 1e-6
 _TOL_MM = _TOL_M * 1000
 
@@ -54,7 +56,9 @@ def _thread_plan(spec):
     """Resolve all section starts in model space before creating the base feature."""
     near, far = spec["near_side"], spec["far_side"]
     _require(not any(e["kind"] == "tapered_tap" for e in near + far),
-             "尚不支持锥管实体螺纹，未创建高级孔")
+             "尚不支持锥管螺纹，未创建高级孔")
+    if spec["thread_representation"] == "cosmetic":
+        return []  # Native annotation is part of the element, independent of Thread profiles.
     positions, normal, thickness = spec["positions_mm"], spec["near_normal"], spec["thickness_mm"]
     jobs = []
     for stack, sign in ((near, 1), (far, -1)):
@@ -94,7 +98,7 @@ def _element_iids():
     if not path:
         return {}
     library = pythoncom.LoadTypeLib(str(path))
-    wanted = {item[2] for item in _ELEMENTS.values()} | {"IAdvancedHoleElementData"}
+    wanted = {item[1] for item in _ELEMENTS.values()} | {"IAdvancedHoleElementData"}
     result = {}
     for i in range(library.GetTypeInfoCount()):
         name = library.GetDocumentation(i)[0]
@@ -116,14 +120,16 @@ def _cast(obj, interface):
     return win32com_client.CastTo(obj, interface)
 
 
-def _element(extension, spec, side):
+def _element(extension, spec, side, group):
     kind = spec["kind"]
-    element_type, fastener, interface = _ELEMENTS[kind]
+    element_type, interface = _ELEMENTS[kind]
+    standard = group["standard"]
+    fastener = fastener_id(standard, kind)
     data = extension.CreateAdvancedHoleElementData(element_type)
     _require(data is not None, f"无法创建 {kind} 定义")
     data.Orientation = side
     data.Size = spec["size"]
-    data.Standard = _ISO
+    data.Standard = STANDARD_IDS[standard]
     data.FastenerType = fastener
     typed = _cast(data, interface)
     if kind in _OVERRIDE:
@@ -133,7 +139,7 @@ def _element(extension, spec, side):
         if spec["angle_deg"] is not None:
             typed.Angle = math.radians(spec["angle_deg"])
     elif kind == "tapped":
-        typed.CustomSizing = 0  # swStraightTapHoleCustomSizing_TapDrillDiameter, no cosmetic thread
+        typed.CustomSizing = _TAP_SIZING[group["thread_representation"]]
     data.DiameterOverride = True
     data.Diameter = spec["diameter_mm"] / 1000
     data.EndCondition = _END[spec["end_condition"]]
@@ -141,31 +147,38 @@ def _element(extension, spec, side):
         if kind == "tapped":
             typed.Equation = 3  # swStraightTapHoleEquation_UserDefinedValue
         data.BlindDepth = spec["depth_mm"] / 1000
-    _check_element(data, spec, side, typed)
+    _check_element(data, spec, side, group, typed)
     return typed
 
 
-def _check_element(data, spec, side, typed=None):
+def _check_element(data, spec, side, group, typed=None):
     kind = spec["kind"]
-    element_type, fastener, interface = _ELEMENTS[kind]
+    element_type, interface = _ELEMENTS[kind]
+    standard = group["standard"]
+    fastener = fastener_id(standard, kind)
     if typed is None:
         data = _cast(data, "IAdvancedHoleElementData")
         typed = _cast(data, interface)
-    expected = {"ElementType": element_type, "Orientation": side, "Standard": _ISO,
+    expected = {"ElementType": element_type, "Orientation": side, "Standard": STANDARD_IDS[standard],
                 "FastenerType": fastener, "EndCondition": _END[spec["end_condition"]]}
     for field, wanted in expected.items():
         value = int(read(data, field))
         _require(value == wanted, f"{kind} 的 {field} 不符，预期 {wanted}，实际 {value}")
     size = str(read(data, "Size") or "").strip()
-    _require(size.casefold() == spec["size"].casefold(), f"本机 ISO 规格不符，实际 {size!r}")
+    _require(size.casefold() == spec["size"].casefold(), f"本机 {standard} 规格不符，实际 {size!r}")
     _require(read(data, "DiameterOverride"), f"{kind} 直径覆盖未生效")
     if kind in _OVERRIDE:
         _require(read(typed, "EndConditionOverride"), f"{kind} 终止条件覆盖未生效")
+    measured = {**spec, "size": size, "element_type": element_type, "fastener_type": fastener,
+                "standard_id": STANDARD_IDS[standard]}
     if kind == "tapped":
-        _require(int(read(typed, "CustomSizing")) == 0, "直攻丝段必须采用无装饰螺纹的底孔")
-    if kind == "tapped" and spec["depth_mm"] is not None:
-        _require(int(read(typed, "Equation")) == 3, "直攻丝段未采用指定深度")
-    measured = {**spec, "size": size, "element_type": element_type, "fastener_type": fastener}
+        thread_representation = group["thread_representation"]
+        sizing = int(read(typed, "CustomSizing"))
+        _require(sizing == _TAP_SIZING[thread_representation],
+                 f"直攻丝段与请求的 {thread_representation} 模式不符，实际 CustomSizing={sizing}")
+        measured["custom_sizing"] = sizing
+        if spec["depth_mm"] is not None:
+            _require(int(read(typed, "Equation")) == 3, "直攻丝段未采用指定深度")
     for field, key in (("Diameter", "diameter_mm"), ("BlindDepth", "depth_mm")):
         if spec[key] is not None:
             value = float(read(data, field)) * 1000
@@ -193,7 +206,8 @@ def _read_stacks(model, feature, spec):
             _require(count == len(expected), f"{key} 孔段数不符，实际 {count}")
             items = list(read(data, "Get" + label + "SideElements") or ()) if count else []
             _require(len(items) == count, f"{key} 孔段数组长度不符")
-            output[key] = [_check_element(item, request, side) for item, request in zip(items, expected)]
+            output[key] = [_check_element(item, request, side, spec)
+                           for item, request in zip(items, expected)]
         return output
     finally:
         read(data, "ReleaseSelectionAccess")
@@ -242,7 +256,7 @@ def _select_faces(model, spec):
 def _prepare_call(model, spec):
     stacks = []
     for side, key in enumerate(("near_side", "far_side")):
-        items = [_element(model.Extension, e, side) for e in spec[key]]
+        items = [_element(model.Extension, e, side, spec) for e in spec[key]]
         stacks.append(VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, items))
     # Dynamic dispatch keeps the explicit VARIANT* out parameter. Never retry a
     # possibly successful write to probe an alternative method signature.
@@ -337,7 +351,7 @@ def _geometry(feature, spec):
 
 
 def inspect_advanced_hole(model, feature, **request):
-    """Inspect the base feature before threads. After cutting, use verify_threads on the saved records."""
+    """Inspect the native stack including cosmetic taps. Verify physical cuts separately after cutting."""
     spec = validate_advanced_hole(**request)
     _require(_feature_type(feature) == "AdvHoleWzd", "返回特征不是原生高级孔 AdvHoleWzd")
     stacks = _read_stacks(model, feature, spec)
@@ -350,20 +364,26 @@ def inspect_advanced_hole(model, feature, **request):
     name, sketch_name = read(feature, "Name"), read(location, "Name")
     _require(name and sketch_name, "无法回读高级孔或定位草图的名称")
     geometry = _geometry(feature, spec)
-    return {**stacks, "feature_name": name, "feature_type": "AdvHoleWzd", "standard": "ISO",
+    tap_count = sum(section["kind"] == "tapped" for section in spec["near_side"] + spec["far_side"])
+    if tap_count:
+        stacks["thread_representation"] = spec["thread_representation"]
+        if spec["thread_representation"] == "cosmetic":
+            stacks["cosmetic_threads"] = _cosmetic_threads(feature, len(positions) * tap_count)
+    return {**stacks, "feature_name": name, "feature_type": "AdvHoleWzd", "standard": spec["standard"],
             "sketch_name": sketch_name, "sketch_positions_mm": positions, "sketch_quality": quality,
             "hole_count": len(positions), "fully_defined": True, "geometry": geometry}
 
 
 def create_advanced_hole(model, *, positions_mm, near_side, far_side=(), standard="ISO",
-                         near_normal=(0, 0, 1), thickness_mm=None):
-    """Create one native Advanced Hole, without renaming, retrying or saving."""
+                         near_normal=(0, 0, 1), thickness_mm=None, thread_representation="cosmetic"):
+    """Create one native Advanced Hole. Straight taps are cosmetic unless explicitly modeled."""
     result = {"status": "blocked", "feature_created": False, "stage": "preflight",
               "feature_name": None, "sketch_name": None, "fully_defined": False, "retryable": False}
     selecting = False
     try:
         spec = validate_advanced_hole(positions_mm=positions_mm, near_side=near_side, far_side=far_side,
-                                      standard=standard, near_normal=near_normal, thickness_mm=thickness_mm)
+                                      standard=standard, near_normal=near_normal, thickness_mm=thickness_mm,
+                                      thread_representation=thread_representation)
         jobs = _thread_plan(spec)
         _require(read(model, "GetType") == 1 and len(read(model, "GetBodies2", 0, False) or ()) == 1,
                  "仅支持单实体零件")

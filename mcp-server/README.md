@@ -325,13 +325,17 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_generate_drawing` | 按 DrawingSpec v1 生成 GB/T/ISO 工程图、SLDDRW、PDF、预览和审查报告。SW2026 单零件支持自动主视、直线全剖、圆形局部放大，以及孔向导原生标注与基准边定位 | 是，写输出文件 |
 | `solidworks_review_drawing` | 按 DrawingSpec 审查工程图结构、布局、尺寸链、孔槽和最终 PDF 尺寸文字边界 | 否，写审查输出 |
 | `solidworks_inspect_drawing` | 只读读取工程图页、视图、尺寸、注释、表格和 BMP 预览证据 | 否，写审查输出 |
-| `solidworks_create_advanced_hole` | [原生 ISO 高级孔（试用）](../references/advanced-hole.md)，单面或双面多段孔，按端面向内排列孔段 | 是 |
-| `solidworks_create_hole_wizard` | [原生 ISO 异型孔向导（试用）](../references/native-parametric-modeling.md)，同一平面上 1–100 个模型空间 XYZ 孔位，单位 mm | 是 |
+| `solidworks_create_advanced_hole` | [原生多标准高级孔（试用）](../references/advanced-hole.md)，单面或双面多段孔，按端面向内排列孔段 | 是 |
+| `solidworks_create_hole_wizard` | [原生多标准异型孔向导（试用）](../references/native-parametric-modeling.md)，同一平面上 1–100 个模型空间 XYZ 孔位，单位 mm | 是 |
 | `solidworks_create_hole_feature` | 草图切除创建盲孔、通孔、沉孔、沉头孔或半圆端槽。默认保留原名、检查完全定义及驱动尺寸 | 是 |
 | `solidworks_inspect_hole_features` | 读取 B-Rep 孔段、复合孔、槽端圆弧并验证孔位 | 否 |
 | `solidworks_add_rotary_motor` | 在活动装配体中新建 Motion Study 并添加匀速旋转马达 | 是 |
 | `solidworks_inspect_motion_studies` | 读取算例、马达/外力数量和结果新鲜度 | 否 |
 | `solidworks_validate_motion_study` | 对时长、类型、马达数量、结果存在性和过期状态执行交付门禁 | 否 |
+
+两个原生孔工具都接受 `standard` 和 `thread_representation`。交互建模时，首次遇到未指定表达方式的螺纹应先询问用户一次。MCP 的 stdio 不阻塞等人输入，省略参数使用原生装饰螺纹线 `cosmetic`。需要切出真实牙型时显式传入 `modeled`。如果旧脚本依赖默认实体切牙，请同步改动调用方。切换孔标准不改变这项选择。
+
+国标传 `GB`。另支持 `ISO`（默认）、`DIN`、`JIS`、`ANSI_METRIC` 和 `KS`。每种类型只映射一个紧固件系列，具体规格依赖本机孔库。见[标准及示例](../references/native-parametric-modeling.md#孔标准与螺纹表示)。
 
 ## 基础装配工具示例
 

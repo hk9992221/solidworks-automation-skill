@@ -12,6 +12,16 @@ metadata: { "openclaw": { "homepage": "https://github.com/hk9992221/solidworks-a
 2. 优先一次只打开、修改一个独立零件。完成一件就重建、检查、保存、关闭该零件，确认已卸载再处理下一件。不要为批量改件一直挂着总装。
 3. 创建或修改后检查整个零件当前配置的草图和特征。即使重建成功也可能欠定义。发现问题先停止自动保存、关闭和批量循环，保留现场并报告具体对象。不得跳过检查或用批量固定掩盖问题。
 
+### 涉及螺纹时先确认
+
+每次新建模任务涉及螺纹且尚未指定表达方式时，在建孔前只问一次，等用户选择。
+
+> 这次用装饰螺纹线（默认），还是切出实体螺旋牙型？
+
+- 已明确选择、要求按默认执行或已给出各组做法时直接执行。同一任务按选择处理整批零件，不逐孔询问。下一次任务重新确认。普通无螺纹孔不用问。已有零件的螺纹不主动转换。
+- 默认、无人值守或调用者未传参时用 `thread_representation="cosmetic"`。用原生装饰螺纹线，STEP 不含螺旋牙面。用户要求真实牙型、切出螺纹或 STEP 保留实体牙时用 `"modeled"`。禁止用三维螺旋线草图替代装饰螺纹或实体螺纹。所选模式失败时停止，不能自行切换。
+- 异型孔和高级孔的标准独立指定。国标、GB/T 对应 `standard="GB"`。还支持 `ISO`（未指定时的默认值）、`DIN`、`JIS`、`ANSI_METRIC` 和 `KS` 的部分孔型。以用户给出的图纸和紧固件为准，核对本机孔库的系列及规格。不得仅根据语言选择国标，也不得把某个标准的孔套用其他标准的尺寸。
+
 ## 快速开始
 
 ### 环境要求
@@ -139,8 +149,8 @@ with SolidWorksSession(version=2026, max_documents=1) as session:
 | 外观与材质 | `scripts/sw_appearance.py` | `references/appearance.md` |
 | 零件建模（草图+特征） | `scripts/sw_part.py` | `references/part-modeling.md` |
 | 标准外啮合直齿轮实体 | `scripts/sw_gear.py` | `references/gears.md` |
-| 原生 ISO 高级孔（试用） | `scripts/sw_advanced_hole.py` | `references/advanced-hole.md` |
-| 原生 ISO 异型孔向导（试用） | `scripts/sw_hole_wizard.py` | `references/native-parametric-modeling.md` |
+| 原生多标准高级孔（试用） | `scripts/sw_advanced_hole.py` | `references/advanced-hole.md` |
+| 原生多标准异型孔向导（试用） | `scripts/sw_hole_wizard.py` | `references/native-parametric-modeling.md` |
 | 盲孔/沉孔/沉头孔/半圆端槽与孔位验收 | `scripts/sw_hole_features.py`、`scripts/sw_review.py` | `references/complex-hole-features.md`、`references/review.md` |
 | 自然语言到参数化设计计划 / VibeCAD | `subskills/solidworks-vibecad/scripts/plan_from_brief.py` | `subskills/solidworks-vibecad/SKILL.md`、`subskills/solidworks-vibecad/README.md` |
 | 多圆角/倒角 CNC 机加工件 | `subskills/solidworks-fillet-chamfer-cnc/scripts/create_cnc_mount_template.py`；高级圆角用 `verify_advanced_fillets.py` | `subskills/solidworks-fillet-chamfer-cnc/SKILL.md`、`subskills/solidworks-fillet-chamfer-cnc/references/cnc-fillet-chamfer-lessons.md` |
@@ -197,7 +207,7 @@ from sw_connect import connect_solidworks, mm, deg, new_document
 5. 原生 SolidWorks 路线优先用 `SolidWorksSession()` 管理连接、打开、新建、保存、导出；需要底层控制时再组合 `sw_connect.py`、`sw_part.py` 等函数。
 6. 当用户需求偏自然语言、参数不完整或需要“行业知识库 + 提示词模板 + 参数化设计计划”时，先读取 `subskills/solidworks-vibecad/SKILL.md`，生成 `design_plan.json` 和执行摘要。
 7. 圆角/倒角很多的 CNC 件、安装座、连接块、支架，先读取 `subskills/solidworks-fillet-chamfer-cnc/SKILL.md`，按“基础体 -> 外轮廓圆角/倒角 -> 孔槽切除 -> 孔口倒角 -> 审查”的稳定顺序执行。
-8. 螺纹孔、攻丝孔默认逐孔切出实体螺旋牙型。向导使用 ISO 攻丝底孔加原生 `SweepThread`，高级孔按直攻丝段分别切削。检查底径、螺距、旋向、切削长度、体积变化、牙面及保存重开后的原生特征。失败时停止，禁止改用装饰螺纹、草图螺旋线或属性交付。独立样件另见 [螺纹孔模板](subskills/solidworks-threaded-holes/SKILL.md)。外螺纹、细牙和锥管螺纹暂不在这两个 MCP 接口的支持范围内。
+8. 螺纹孔按[螺纹选择规则](#涉及螺纹时先确认)执行。默认核对原生装饰螺纹线、孔位、底径、规格和深度。实体模式按孔位切出 `SweepThread`，核对螺距、旋向、长度、切削体积和牙面。保存重开后复验。独立样件用[螺纹孔模板](subskills/solidworks-threaded-holes/SKILL.md)。两个孔向导工具的实体模式限指定公制粗牙右旋内螺纹，不支持外螺纹和锥管攻丝。
 
 **齿轮路由门禁：** 当用户说“画/建模/生成齿轮”时，先读取 `references/gears.md`，不得把实体齿轮需求替换成 Gear Mate。只有标准外啮合直齿轮且已知模数、齿数、压力角、齿宽和轴孔时，才使用 `scripts/sw_gear.py`；制造任务不得臆造参数，仅做视觉 demo 时可显式声明默认值。斜齿、锥齿、内齿、齿条、蜗轮蜗杆、变位或生产级修形/侧隙必须转专用路线或人工复核，不强套标准直齿轮脚本。“齿轮联动/传动/配合”才路由到 `sw_assembly.add_gear_mate_by_cylinders()`。
 

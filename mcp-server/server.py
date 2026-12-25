@@ -53,6 +53,7 @@ if str(REPO_DIR) not in sys.path:
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from scripts.sw_hole_standards import HoleStandard, ThreadRepresentation  # noqa: E402
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
 from scripts.core.execution import normalize_tool_payload  # noqa: E402
 from artifact_access import ArtifactAccess, MAX_INLINE  # noqa: E402
@@ -1197,11 +1198,14 @@ class SolidWorksHoleFeatureInput(BaseInput):
 
 
 class SolidWorksHoleWizardInput(BaseInput):
-    """Native ISO Hole Wizard, on a single planar face of a single-solid part."""
+    """Native metric Hole Wizard, on a single planar face of a single-solid part."""
 
-    standard: Literal["ISO"] = "ISO"
+    standard: HoleStandard = "ISO"
+    thread_representation: ThreadRepresentation = Field(
+        default="cosmetic",
+        description="For straight taps ask once per interactive job unless specified. cosmetic = native annotation, modeled = cut physical teeth. No automatic substitution.")
     hole_type: Literal["counterbore", "countersink", "clearance", "tapped"]
-    size: str = Field(min_length=1, max_length=100, description="Exact fastener size string from the local ISO Hole Wizard database.")
+    size: str = Field(min_length=1, max_length=100, description="Exact fastener size string from the selected local Hole Wizard catalog. E.g. M6 or M6x1.0 depending on the standard.")
     positions_mm: list[tuple[FiniteFloat, FiniteFloat, FiniteFloat]] = Field(
         min_length=1, max_length=100, description="One or more model-space [x,y,z] entry points in mm on the same planar face.")
     end_condition: Literal["through_all", "blind"] = "through_all"
@@ -1226,10 +1230,10 @@ _HoleVector = tuple[_HoleNumber, _HoleNumber, _HoleNumber]
 
 
 class AdvancedHoleElementInput(BaseInput):
-    """One ISO Advanced Hole element, ordered from the outer face inward."""
+    """One metric Advanced Hole element, ordered from the outer face inward."""
 
-    kind: Literal["counterbore", "countersink", "straight", "tapped", "tapered_tap"]
-    size: str = Field(min_length=1, max_length=100, description="Exact size string from the local ISO hole database.")
+    kind: Literal["counterbore", "countersink", "straight", "tapped"]
+    size: str = Field(min_length=1, max_length=100, description="Exact size string from the selected local hole database.")
     diameter_mm: _HoleNumber = Field(gt=0)
     end_condition: Literal["blind", "through_all", "up_to_next"] = "blind"
     depth_mm: Optional[_HoleNumber] = Field(default=None, gt=0, description="Depth of this element only. Required for blind elements.")
@@ -1237,9 +1241,12 @@ class AdvancedHoleElementInput(BaseInput):
 
 
 class SolidWorksAdvancedHoleInput(BaseInput):
-    """Native ISO Advanced Hole with at least two elements in total."""
+    """Native metric Advanced Hole with at least two elements in total."""
 
-    standard: Literal["ISO"] = "ISO"
+    standard: HoleStandard = "ISO"
+    thread_representation: ThreadRepresentation = Field(
+        default="cosmetic",
+        description="For straight taps ask once per interactive job unless specified. cosmetic = native annotation, modeled = cut physical teeth. No automatic substitution.")
     positions_mm: list[_HoleVector] = Field(
         min_length=1, max_length=100, description="Model-space [x,y,z] entry points in mm on the same planar near face.")
     near_normal: _HoleVector = Field(default=(0.0, 0.0, 1.0), description="Outward normal of the near face in model space.")
@@ -3873,15 +3880,16 @@ def solidworks_inspect_drawing(params: SolidWorksInspectDrawingInput) -> str:
 
 @mcp.tool(
     name="solidworks_create_hole_wizard",
-    title="Create Native ISO Hole Wizard Holes",
+    title="Create Native Metric Hole Wizard Holes",
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 )
 def solidworks_create_hole_wizard(params: SolidWorksHoleWizardInput) -> str:
-    """Pilot: create native ISO Hole Wizard (异型孔向导) counterbore, countersink, clearance or tapped holes.
+    """Pilot: create native GB, ISO, DIN, JIS, ANSI_METRIC or KS Hole Wizard (异型孔向导) counterbore, countersink, clearance or tapped holes.
 
     Supply exact catalog size and model XYZ entry points on one planar face of a single solid.
-    Tapped holes create an ISO tap drill plus an actual right-hand Metric Tap SweepThread per point.
-    Supported coarse threads: M3/M4/M5/M6/M8/M10/M12. No cosmetic fallback or automatic retries.
+    Before creating taps, ask once per interactive job: 装饰螺纹线（默认）还是实体切削牙型？ Skip if specified.
+    Native tapped holes use cosmetic threads by default. Explicit modeled uses a tap drill and
+    right-hand Metric Tap SweepThread per point (coarse M3/M4/M5/M6/M8/M10/M12). No fallback or retries.
     Preserves the native name and checks the position sketch. Does not save.
     """
 
@@ -3908,15 +3916,16 @@ def solidworks_create_hole_wizard(params: SolidWorksHoleWizardInput) -> str:
 
 @mcp.tool(
     name="solidworks_create_advanced_hole",
-    title="Create Native ISO Advanced Hole",
+    title="Create Native Metric Advanced Hole",
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 )
 def solidworks_create_advanced_hole(params: SolidWorksAdvancedHoleInput) -> str:
-    """Pilot: create a native ISO Advanced Hole (高级孔) with stacked near and optional far side elements.
+    """Pilot: create a native GB, ISO, DIN, JIS, ANSI_METRIC or KS Advanced Hole (高级孔) with stacked near and optional far side elements.
 
-    Supply model XYZ entry points, the near face outward normal and ISO catalog sizes.
-    Order each side from the outside inward. Tapped sections require the drill diameter and create
-    physical, right-hand Metric Tap threads. Tapered taps are blocked. No cosmetic fallback, retry or save.
+    Supply model XYZ entry points, the near face outward normal and exact catalog sizes.
+    Order each side from the outside inward. Tapped sections require the drill diameter.
+    Ask once per interactive job unless specified: 装饰螺纹线（默认）还是实体切削牙型？
+    Default cosmetic, explicit modeled cuts right-hand Metric Tap threads. No tapered taps, fallback, retry or save.
     """
 
     def op():

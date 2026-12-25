@@ -1033,15 +1033,16 @@ def mirror_feature(model, feature_name, mirror_plane_name):
 
 
 def hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
-                end_condition="through_all", depth_mm=None, thread_depth_mm=None):
-    """创建单平面原生异型孔组，请传模型空间毫米坐标，检查返回的 status。"""
+                end_condition="through_all", depth_mm=None, thread_depth_mm=None,
+                thread_representation="cosmetic"):
+    """单平面原生异型孔组，模型坐标用 mm。默认装饰螺纹线，实体切牙传 modeled。"""
     if __package__:
         from .sw_hole_wizard import create_hole_wizard
     else:
         from sw_hole_wizard import create_hole_wizard
     return create_hole_wizard(model, hole_type=hole_type, size=size, positions_mm=positions_mm,
                               standard=standard, end_condition=end_condition, depth_mm=depth_mm,
-                              thread_depth_mm=thread_depth_mm)
+                              thread_depth_mm=thread_depth_mm, thread_representation=thread_representation)
 
 
 def rib(model, sketch_name, thickness, direction=True):

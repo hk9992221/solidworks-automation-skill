@@ -76,7 +76,7 @@ def test_actual_native_name_group_count_and_rotated_coordinates(wizard, part):
 
 
 @pytest.mark.parametrize("params", [
-    {"standard": "GB"}, {"hole_type": "slot"}, {"size": ""}, {"positions_mm": []},
+    {"standard": "UNKNOWN"}, {"thread_representation": "sketch"}, {"hole_type": "slot"}, {"size": ""}, {"positions_mm": []},
     {"positions_mm": [[1, 3, 10]] * 2}, {"positions_mm": [[1, float("nan"), 10]]},
     {"positions_mm": [[1, 2]]}, {"positions_mm": [[20, 15, 10], [50, 15, 11]]},
     {"size": "M8"}, {"depth_mm": 3}, {"end_condition": "blind"},
@@ -119,7 +119,7 @@ def test_tap_requires_real_cuts_after_native_tap_drill(wizard, part, monkeypatch
     api = Obj(resolve_metric=lambda _: dict(drill_mm=5, nominal_mm=6), model_threads=cut)
     monkeypatch.setattr(wizard, "_thread_api", lambda: api)
     kwargs = {} if through else dict(end_condition="blind", depth_mm=15, thread_depth_mm=11)
-    result = run(wizard, part, hole_type="tapped", **kwargs)
+    result = run(wizard, part, hole_type="tapped", thread_representation="modeled", **kwargs)
     if fault == "catalog":
         assert result["status"] == "blocked" and len(part.calls) == 1
         return
@@ -311,3 +311,84 @@ def test_2024_enum_fallback_requires_exact_catalog_and_dimensions(wizard, part, 
         assert result["status"] == "blocked" and not result["feature_created"]
     else:
         assert result["status"] == "review_required" and not result["fully_defined"]
+
+
+@pytest.mark.parametrize("code,sid,fastener", [
+    ("ISO", 8, 147), ("GB", 13, 359), ("DIN", 4, 76), ("JIS", 9, 164),
+    ("ANSI_METRIC", 1, 43), ("KS", 14, 455),
+])
+@pytest.mark.parametrize("through", [True, False])
+def test_default_tap_uses_native_cosmetic_not_thread_cut(wizard, part, monkeypatch, code, sid, fastener, through):
+    data = part.data
+    part.feature.GetFirstSubFeature.GetNextSubFeature = Obj(
+        GetTypeName2="CosmeticThread", Name="C1", IsSuppressed=False,
+        GetNextSubFeature=Obj(GetTypeName2="CosmeticThread", Name="C2", IsSuppressed=False, GetNextSubFeature=None))
+    size = "M6x1.0" if code in ("JIS", "ANSI_METRIC") else "M6"
+    data.Standard2, data.FastenerType2, data.FastenerSize = sid, fastener, size
+    data.Type, data.FastenerType = (33 if through else 31), "螺纹孔"
+    data.EndCondition = data.ThreadEndCondition = int(through)
+    data.ThreadDiameter, data.TapDrillDiameter, data.ThruTapDrillDiameter = .006, .005, .005
+    data.TapDrillDepth, data.ThreadDepth = .014, .010
+    part.feature.GetFaces = [Obj(GetSurface=Obj(IsCylinder=True,
+        CylinderParams=(x, .015, 0, 0, 0, -1, .0025))) for x in (.020, .060)]
+    monkeypatch.setattr(wizard, "_thread_api", lambda: pytest.fail("unexpected modeled thread"))
+
+    def native(*args):
+        assert args[:5] == (4, sid, fastener, size, int(through))
+        assert args[6] == (-1 if through else .014)
+        assert args[8] == (-1 if through else .010)
+        assert args[14:16] == (1, int(through))
+        data.Type = 48 if through else 46
+        part.calls.append(("cosmetic", args))
+        return part.feature
+
+    part.FeatureManager.HoleWizard5 = native
+    depth = {} if through else dict(end_condition="blind", depth_mm=14, thread_depth_mm=10)
+    result = run(wizard, part, hole_type="tapped", standard=code, size=size, **depth)
+    assert result["status"] == "ok", result
+    assert result["standard"] == code and result["thread_representation"] == "cosmetic"
+    assert result["cosmetic_threads"] == ["C1", "C2"]
+    assert "modeled_threads" not in result and result["measurements"]["ThreadDiameter_mm"] == 6
+    if not through:
+        assert result["measurements"]["ThreadDepth_mm"] == 10
+    assert [k for k, _ in part.calls] == ["initialize", "cosmetic", "solve"]
+
+
+@pytest.mark.parametrize("field,value", [("Type", 33), ("Type", 52), ("Standard2", 8),
+    ("FastenerType2", 147), ("FastenerSize", "M8"), ("ThreadEndCondition", 0), ("ThreadDiameter", .005), ("ThreadDiameter", .008)])
+def test_wrong_or_missing_cosmetic_evidence_never_retries(wizard, part, field, value):
+    data = part.data
+    data.Standard2, data.FastenerType2, data.FastenerType, data.Type = 13, 359, "螺纹孔", 33
+    data.ThruTapDrillDiameter, data.ThreadDiameter, data.ThreadEndCondition = .005, .006, 1
+    part.feature.GetFaces = [Obj(GetSurface=Obj(IsCylinder=True,
+        CylinderParams=(x, .015, 0, 0, 0, -1, .0025))) for x in (.020, .060)]
+
+    def native(*args):
+        data.Type = 48
+        setattr(data, field, value)
+        part.calls.append(("cosmetic", args))
+        return part.feature
+
+    part.FeatureManager.HoleWizard5 = native
+    result = run(wizard, part, hole_type="tapped", standard="GB")
+    assert result["status"] == "review_required" and result["feature_created"]
+    assert [k for k, _ in part.calls] == ["initialize", "cosmetic", "solve"]
+
+
+def test_wrong_standard_blocks_before_creation(wizard, part):
+    result = run(wizard, part, standard="GB")
+    assert result["status"] == "blocked" and not result["feature_created"]
+    assert part.calls == [("initialize", (0, 13, 361, "M6", 1))]
+
+
+def test_cosmetic_tap_spacing_respects_nominal_diameter(wizard, part):
+    result = run(wizard, part, hole_type="tapped", size="M6x1.0",
+                 positions_mm=[[20, 15, 10], [25.5, 15, 10]])
+    assert result["status"] == "blocked" and not part.calls and "孔距" in result["error"]
+
+
+@pytest.mark.parametrize("suppressed,count", [(True, 1), (False, 2)])
+def test_cosmetic_thread_must_be_present_and_active(wizard, suppressed, count):
+    child = Obj(GetTypeName2="CosmeticThread", Name="C1", IsSuppressed=suppressed, GetNextSubFeature=None)
+    with pytest.raises(RuntimeError, match="装饰螺纹线"):
+        wizard._cosmetic_threads(Obj(GetFirstSubFeature=child), count)

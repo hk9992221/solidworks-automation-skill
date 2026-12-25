@@ -308,22 +308,22 @@
     },
     {
       "id": "native_advanced_hole",
-      "label": "原生 ISO 高级孔（单面及双面多段孔）",
+      "label": "原生多标准高级孔（单面及双面多段孔）",
       "level": "pilot",
       "backends": ["solidworks-com"],
       "verified_versions": [],
-      "dependencies": ["SolidWorks", "pywin32", "sldworks.tlb", "Hole Wizard ISO database"],
-      "limitations": ["仅单实体、平面入口，双面需平行端面和实际板厚。SW2024 SP0.1 已验证 ISO 单面和双面四孔板的直孔与柱形沉孔组合、定位草图、孔壁和重开，另验证了柱形沉孔后接 M6 实体螺纹。锥管攻丝暂不支持。"],
+      "dependencies": ["SolidWorks", "pywin32", "sldworks.tlb", "Hole Wizard database for the selected standard"],
+      "limitations": ["GB、ISO、DIN、JIS、ANSI_METRIC、KS 的部分孔段。直攻丝默认装饰螺纹线，显式 modeled 时切出实体牙型。仅单实体、平面入口，双面需平行端面和实际板厚。SW2024 SP0.1 已验证 ISO 单面和双面四孔板的直孔与柱形沉孔组合、定位草图、孔壁和重开，另验证了柱形沉孔后接 M6 实体螺纹。锥管攻丝暂不支持。"],
       "allowed_modes": ["interactive", "reviewed"]
     },
     {
       "id": "native_iso_hole_wizard",
-      "label": "原生 ISO 异型孔向导",
+      "label": "原生多标准异型孔向导",
       "level": "pilot",
       "backends": ["solidworks-com"],
       "verified_versions": [],
-      "dependencies": ["SolidWorks", "pywin32", "swconst.tlb", "Hole Wizard ISO database"],
-      "limitations": ["限单实体零件单个平面，需使用本机 ISO 数据库的精确规格名。SW2024 SP0.1 已验证 M6 间隙孔、柱形沉头孔、锥形沉头孔和盲、通攻丝孔的四孔板。直攻丝按孔位切出 Metric Tap 实体内螺纹。其他规格需复验，不自动转换为草图切除。"],
+      "dependencies": ["SolidWorks", "pywin32", "swconst.tlb", "Hole Wizard database for the selected standard"],
+      "limitations": ["限单实体零件单个平面，按本机孔库精确规格选择 GB、ISO、DIN、JIS、ANSI_METRIC 或 KS 的特定系列。SW2024 SP0.1 已验证 M6 间隙孔、柱形沉头孔、锥形沉头孔和盲、通攻丝孔的四孔板。直攻丝默认装饰螺纹线，显式 modeled 时逐孔切出 Metric Tap 实体内螺纹。其他规格需复验，不自动转换为草图切除。"],
       "allowed_modes": ["interactive", "reviewed"]
     },
     {
