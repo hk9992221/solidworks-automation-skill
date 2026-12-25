@@ -32,7 +32,7 @@ python mcp-server\server.py
 
 ## 工具发现模式（默认）
 
-默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，73 个原生工具可按需检索。
+默认 `SW_MCP_DISCOVERY=search`：`tools/list` 只暴露三个发现入口，74 个原生工具可按需检索。
 默认信任客户端已取得当前任务授权，任务内调用不再逐次请求服务端批准；需要更严格控制时
 可启用 `server` 模式。初始工具列表体积可通过
 `python -m pytest -q tests/test_mcp_discovery_quality.py` 验证。
@@ -45,7 +45,7 @@ python mcp-server\server.py
 
 直接点名调用被隐藏的原生工具同样会经过网关，未知工具一律拒绝。
 
-需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 73 个命名工具。
+需要客户端逐工具展示权限提示时，用 `SW_MCP_DISCOVERY=full` 显示全部 74 个命名工具。
 两种模式共用同一套执行检查；`stdio` 和 `--transport streamable-http` 行为一致。
 
 ### 环境变量
@@ -126,7 +126,7 @@ python scripts\validate_mcp.py --mode search
 ```
 
 发现模式校验会确认 3 个入口可见、每个必需工具都能按名称检索并读到 Schema；完整模式校验
-73 个工具全部可见。
+74 个工具全部可见。
 
 ## HTTP 传输（streamable-http）
 
@@ -178,7 +178,7 @@ python mcp-server\server.py --transport streamable-http --host 0.0.0.0 --port 80
 - 读取适配复用既有 Artifact Ledger；文件改变、目录越界或任意路径参数均不能作为已验证产物读取。
 
 远端输入仍需预先放到 CAD 主机；产物读取接口只服务已有交付文件。
-工具**当前共 73 个**。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
+工具**当前共 74 个**。发现模式下这些工具不出现在 `tools/list` 中，但检索、Schema 读取和执行行为与完整模式一致。`cadstudio_list_drc_rules` 列出设计审计规则；`cadstudio_check_drc` 检查中性文档并写报告，属于写操作，严格模式需要审批。API 查证可按需配置依赖，其权限行为见上文。
 
 ## Windows MCPB 扩展
 
@@ -325,6 +325,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_generate_drawing` | 按 DrawingSpec v1 生成 GB/T/ISO 工程图、SLDDRW、PDF、预览和审查报告。SW2026 单零件支持自动主视、直线全剖、圆形局部放大，以及孔向导原生标注与基准边定位 | 是，写输出文件 |
 | `solidworks_review_drawing` | 按 DrawingSpec 审查工程图结构、布局、尺寸链、孔槽和最终 PDF 尺寸文字边界 | 否，写审查输出 |
 | `solidworks_inspect_drawing` | 只读读取工程图页、视图、尺寸、注释、表格和 BMP 预览证据 | 否，写审查输出 |
+| `solidworks_create_advanced_hole` | [原生 ISO 高级孔（试用）](../references/advanced-hole.md)，单面或双面多段孔，按端面向内排列孔段 | 是 |
 | `solidworks_create_hole_wizard` | [原生 ISO 异型孔向导（试用）](../references/native-parametric-modeling.md)，同一平面上 1–100 个模型空间 XYZ 孔位，单位 mm | 是 |
 | `solidworks_create_hole_feature` | 草图切除创建盲孔、通孔、沉孔、沉头孔或半圆端槽。默认保留原名、检查完全定义及驱动尺寸 | 是 |
 | `solidworks_inspect_hole_features` | 读取 B-Rep 孔段、复合孔、槽端圆弧并验证孔位 | 否 |

@@ -27,7 +27,7 @@ import time
 from contextlib import redirect_stdout
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional
+from typing import Annotated, Any, Dict, Literal, Optional
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -1216,6 +1216,43 @@ class SolidWorksHoleWizardInput(BaseInput):
             raise ValueError("Only blind tapped holes require thread_depth_mm.")
         if self.thread_depth_mm is not None and self.thread_depth_mm > self.depth_mm:
             raise ValueError("Thread depth exceeds hole depth.")
+        return self
+
+
+_HoleNumber = Annotated[FiniteFloat, Field(strict=True)]
+_HoleVector = tuple[_HoleNumber, _HoleNumber, _HoleNumber]
+
+
+class AdvancedHoleElementInput(BaseInput):
+    """One ISO Advanced Hole element, ordered from the outer face inward."""
+
+    kind: Literal["counterbore", "countersink", "straight", "tapped", "tapered_tap"]
+    size: str = Field(min_length=1, max_length=100, description="Exact size string from the local ISO hole database.")
+    diameter_mm: _HoleNumber = Field(gt=0)
+    end_condition: Literal["blind", "through_all", "up_to_next"] = "blind"
+    depth_mm: Optional[_HoleNumber] = Field(default=None, gt=0, description="Depth of this element only. Required for blind elements.")
+    angle_deg: Optional[_HoleNumber] = Field(default=None, gt=0, lt=180, description="Included angle for countersinks only.")
+
+
+class SolidWorksAdvancedHoleInput(BaseInput):
+    """Native ISO Advanced Hole with at least two elements in total."""
+
+    standard: Literal["ISO"] = "ISO"
+    positions_mm: list[_HoleVector] = Field(
+        min_length=1, max_length=100, description="Model-space [x,y,z] entry points in mm on the same planar near face.")
+    near_normal: _HoleVector = Field(default=(0.0, 0.0, 1.0), description="Outward normal of the near face in model space.")
+    thickness_mm: Optional[_HoleNumber] = Field(default=None, gt=0, description="Face separation in mm. Required with far_side.")
+    near_side: list[AdvancedHoleElementInput] = Field(
+        min_length=1, max_length=16, description="Near face inward. Only the last element may be non-blind. Use up_to_next with far_side.")
+    far_side: list[AdvancedHoleElementInput] = Field(
+        default_factory=list, max_length=16, description="Blind elements ordered from the far face inward.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+    @model_validator(mode="after")
+    def validate_stack(self):
+        from scripts.advanced_hole_spec import validate_advanced_hole
+
+        validate_advanced_hole(**self.model_dump(exclude={"response_format"}))
         return self
 
 
@@ -3830,6 +3867,38 @@ def solidworks_create_hole_wizard(params: SolidWorksHoleWizardInput) -> str:
 
 
 @mcp.tool(
+    name="solidworks_create_advanced_hole",
+    title="Create Native ISO Advanced Hole",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_create_advanced_hole(params: SolidWorksAdvancedHoleInput) -> str:
+    """Pilot: create a native ISO Advanced Hole (高级孔) with stacked near and optional far side elements.
+
+    Supply model XYZ entry points, the near face outward normal and ISO catalog sizes.
+    Order each side from the outside inward. No fallback to cuts, automatic retry or save.
+    """
+
+    def op():
+        sw, model = _active_part_required()
+        capability = "native_advanced_hole"
+        blocked = _host_version_blocked(sw, capability)
+        if blocked:
+            return {**blocked, "capability_level": "pilot", "capability_id": capability}
+        from scripts.sw_advanced_hole import create_advanced_hole
+
+        result = create_advanced_hole(model, **params.model_dump(exclude={"response_format"}))
+        if result.get("status") != "ok":
+            result.update(retryable=False, manual_review_required=True)
+            # Keep blocked/partial outcomes intact when normalizing execution flags.
+            if result.get("feature_created") is not True:
+                result["creation_confirmed"] = result.pop("feature_created", None)
+            result.setdefault("message", result.get("error") or "Check the active part and Advanced Hole settings.")
+        return {**result, "capability_level": "pilot", "capability_id": capability, "document": _model_summary(model)}
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
     name="solidworks_create_hole_feature",
     title="Create SolidWorks Hole or Semicircular Slot",
     annotations={
@@ -3840,7 +3909,7 @@ def solidworks_create_hole_wizard(params: SolidWorksHoleWizardInput) -> str:
     },
 )
 def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
-    """Create sketch-based cuts for a blind/through/compound hole or semicircular slot on the active part.
+    """Create sketch-based cuts for a blind/through/compound hole (孔特征) or semicircular slot on the active part.
 
     Set reverse_direction=true when the material lies on the opposite side of the sketch plane
     so the one-sided cut extends into the body; omitting it keeps the existing direction.

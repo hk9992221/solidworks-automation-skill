@@ -1,6 +1,6 @@
 # 复杂孔槽自动化
 
-明确要求原生孔向导或标准紧固件孔时，见 [ISO 异型孔向导与参数化建模](native-parametric-modeling.md)。向导使用模型空间 XYZ 毫米坐标。规则通孔、盲孔可按 [设计规格](design-spec.md) 创建母孔与原生阵列。
+双面孔、多段阶梯孔或指定 Advanced Hole 时，使用 [高级孔接口](advanced-hole.md)。明确要求原生孔向导或标准紧固件孔时，见 [ISO 异型孔向导与参数化建模](native-parametric-modeling.md)。向导使用模型空间 XYZ 毫米坐标。规则通孔、盲孔可按 [设计规格](design-spec.md) 创建母孔与原生阵列。
 
 ## 支持范围
 

@@ -5,7 +5,7 @@ description: SolidWorks ISO 公制内螺纹孔自动化子技能。用于创建�
 
 # SolidWorks Threaded Holes
 
-用户要求原生异型孔攻丝规格时，使用 [根工具的 ISO 向导](../../references/native-parametric-modeling.md)，传入 `hole_type=tapped`。盲孔同时给出底孔和螺纹深度。需要真实螺旋牙型时再考虑下方 Thread 模板。不得因向导失败而自动换用该模板。下方验证记录只对应上游历史版本，本 Fork 变更须复验。
+多段高级孔中的直攻丝或锥管攻丝按 [高级孔说明](../../references/advanced-hole.md) 使用 `tapped` 或 `tapered_tap`。用户要求原生异型孔攻丝规格时，使用 [根工具的 ISO 向导](../../references/native-parametric-modeling.md)，传入 `hole_type=tapped`。盲孔同时给出底孔和螺纹深度。需要真实螺旋牙型时再考虑下方 Thread 模板。不得因向导失败而自动换用该模板。下方验证记录只对应上游历史版本，本 Fork 变更须复验。
 
 ## 先判定能力等级
 

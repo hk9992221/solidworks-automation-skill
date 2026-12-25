@@ -307,6 +307,16 @@
       "allowed_modes": ["interactive", "reviewed"]
     },
     {
+      "id": "native_advanced_hole",
+      "label": "原生 ISO 高级孔（单面及双面多段孔）",
+      "level": "pilot",
+      "backends": ["solidworks-com"],
+      "verified_versions": [],
+      "dependencies": ["SolidWorks", "pywin32", "Hole Wizard ISO database"],
+      "limitations": ["仅单实体、平面入口，双面需平行端面和实际板厚。需本机 ISO 规格。已做离线测试，仍需在目标 SolidWorks 上验证。"],
+      "allowed_modes": ["interactive", "reviewed"]
+    },
+    {
       "id": "native_iso_hole_wizard",
       "label": "原生 ISO 异型孔向导",
       "level": "pilot",

@@ -21,6 +21,7 @@ npx github:hk9992221/solidworks-automation-skill --target codex
 |---|---|---|
 | 切除、凸台 | `solidworks_sketch_and_extrude` | 默认检查草图。单向切除允许 `depth_mm=0` 表示贯穿 |
 | 按直径、槽宽等自定几何 | `solidworks_create_hole_feature` | 草图平面局部 XY，单位 mm。普通孔、复合孔和半圆端槽使用草图切除 |
+| [多段高级孔](advanced-hole.md) | `solidworks_create_advanced_hole` | 原生 `AdvHoleWzd` 特征，近端和远端分别按由外向内的顺序给出孔段 |
 | 标准紧固件孔、异型孔向导 | `solidworks_create_hole_wizard` | 模型空间 XYZ，单位 mm。试用单个原生 `HoleWzd` 特征，可有多个定位点 |
 | 规则孔距、数量可改 | [设计规格](design-spec.md) 中的 `holes[].pattern` | 单特征通孔或盲孔作为母孔，支持单向、双向线性和整周圆周阵列 |
 | 已有母特征的双向线性阵列 | `solidworks_pattern` | 传实际母特征名和两组方向、间距、数量。第二组字段为 `second_direction`、`second_spacing_mm`、`second_count` |
@@ -58,7 +59,7 @@ npx github:hk9992221/solidworks-automation-skill --target codex
 }
 ```
 
-支持 `counterbore`（内六角圆柱头沉孔）、`countersink`（内六角沉头螺钉孔）、`clearance`（螺钉间隙孔）、`tapped`（攻丝孔）。每次限同一平面实体面上的 1–100 个点。盲孔传 `end_condition="blind"` 和 `depth_mm`。仅盲攻丝孔另传 `thread_depth_mm`，且不得超过底孔深度。贯穿孔省略深度。当前没有实现 GB、DIN、ANSI、异形截面或 Advanced Hole。
+支持 `counterbore`（内六角圆柱头沉孔）、`countersink`（内六角沉头螺钉孔）、`clearance`（螺钉间隙孔）、`tapped`（攻丝孔）。每次限同一平面实体面上的 1–100 个点。盲孔传 `end_condition="blind"` 和 `depth_mm`。仅盲攻丝孔另传 `thread_depth_mm`，且不得超过底孔深度。贯穿孔省略深度。当前没有实现 GB、DIN、ANSI 或任意异形截面。多段高级孔另用 [Advanced Hole](advanced-hole.md)。
 
 工具通过 `CreateDefinition`、`InitializeHole` 和 `CreateFeature` 调用本机向导。创建后核对实际类型、规格、深度、孔数、定位点、求解状态和名称。结果中的 `sketch_positions_mm` 是变换后的草图局部坐标，顺序可能变化。多点向导与原生阵列分别建模，前者没有独立阵列特征。
 

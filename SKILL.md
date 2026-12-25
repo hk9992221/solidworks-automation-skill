@@ -111,6 +111,7 @@ with SolidWorksSession(version=2026) as session:
 
 - 保留 SolidWorks 生成的特征名和草图名。业务标签只写入返回证据中的 `semantic_id`。后续编辑、阵列和工程图使用实际回读的名称。用户明确要求重命名时才开启普通孔工具的 `rename_features`。
 - 先确定基准、边距、孔距和应随尺寸变化的几何关系。坐标仅用于初始放置，优先用驱动尺寸及重合、同心、水平、垂直、对称等关系表达设计意图。只有用户明确要求草稿时才可关闭 `fully_define`。未通过检查时保留现场并报告，不得关闭检查后重试。
+- 用户要求高级孔、Advanced Hole 或两端多段阶梯孔时，读取 [高级孔](references/advanced-hole.md)，调用 `solidworks_create_advanced_hole`。先确认近端外法向、板厚、两端由外向内的各段规格和终止条件。回读 `AdvHoleWzd`、孔段和定位草图。失败时停止并检查现场，禁止自动重试、保存或改用普通孔工具。
 - 用户要求异型孔、异形孔向导、Hole Wizard 或原生标准孔时，优先调用 `solidworks_create_hole_wizard`。核对本机标准、紧固件和规格。禁止将普通切除或真实 Thread 当作原生异型孔交付。向导失败可能留下特征，先检查现有模型，禁止自动重试或保存。
 - 等距、矩形和整周分布的普通通孔或盲孔优先按设计规格建母孔及原生阵列。异型孔的多点定位是同一向导特征下的多个孔位。两种方式需分别验证数量、位置和驱动方式。
 
@@ -133,6 +134,7 @@ with SolidWorksSession(version=2026) as session:
 | 外观与材质 | `scripts/sw_appearance.py` | `references/appearance.md` |
 | 零件建模（草图+特征） | `scripts/sw_part.py` | `references/part-modeling.md` |
 | 标准外啮合直齿轮实体 | `scripts/sw_gear.py` | `references/gears.md` |
+| 原生 ISO 高级孔（试用） | `scripts/sw_advanced_hole.py` | `references/advanced-hole.md` |
 | 原生 ISO 异型孔向导（试用） | `scripts/sw_hole_wizard.py` | `references/native-parametric-modeling.md` |
 | 盲孔/沉孔/沉头孔/半圆端槽与孔位验收 | `scripts/sw_hole_features.py`、`scripts/sw_review.py` | `references/complex-hole-features.md`、`references/review.md` |
 | 自然语言到参数化设计计划 / VibeCAD | `subskills/solidworks-vibecad/scripts/plan_from_brief.py` | `subskills/solidworks-vibecad/SKILL.md`、`subskills/solidworks-vibecad/README.md` |

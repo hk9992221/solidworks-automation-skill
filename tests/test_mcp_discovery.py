@@ -400,7 +400,8 @@ def test_full_mode_hides_discovery_entries_and_search_mode_hides_tools(tmp_path)
                          ledger=ApprovalLedger(tmp_path / "b"))
     names = {tool.name for tool in full_gate.list_tools()}
     assert names.isdisjoint(DISCOVERY_TOOLS)
-    assert len(names) == 73
+    assert len(names) == 74
+    assert "solidworks_create_advanced_hole" in names
 
 
 def test_describe_preserves_original_input_and_output_schema(tmp_path):
@@ -593,13 +594,19 @@ def test_stdio_approval_can_be_consumed_only_in_the_same_session(tmp_path):
 
 def test_stdio_active_document_writes_are_blocked_in_both_call_paths(tmp_path):
     async def handler(session):
-        direct = await session.call_tool("solidworks_save_document", {"params": {}})
-        wrapped = await session.call_tool("sw_call_tool", {
-            "name": "solidworks_save_document", "arguments": {"params": {}}
-        })
-        for result in (direct, wrapped):
-            assert result.isError
-            assert "需要 document_target" in result.content[0].text
+        advanced_hole = {
+            "positions_mm": [[30, 18, 20]],
+            "near_side": [
+                {"kind": "counterbore", "size": "M6", "diameter_mm": 11, "depth_mm": 6},
+                {"kind": "straight", "size": "M6", "diameter_mm": 6.6, "end_condition": "through_all"},
+            ],
+        }
+        for name, params in (("solidworks_save_document", {}), ("solidworks_create_advanced_hole", advanced_hole)):
+            direct = await session.call_tool(name, {"params": params})
+            wrapped = await session.call_tool("sw_call_tool", {"name": name, "arguments": {"params": params}})
+            for result in (direct, wrapped):
+                assert result.isError
+                assert "需要 document_target" in result.content[0].text
 
     asyncio.run(_with_session(_stdio_env(tmp_path, "search"), handler))
 
@@ -608,7 +615,8 @@ def test_stdio_full_mode_keeps_legacy_surface(tmp_path):
     async def handler(session):
         listed = await session.list_tools()
         names = {tool.name for tool in listed.tools}
-        assert len(names) == 73
+        assert len(names) == 74
+        assert "solidworks_create_advanced_hole" in names
         assert names.isdisjoint(DISCOVERY_TOOLS)
         assert "solidworks_save_document" in names
 

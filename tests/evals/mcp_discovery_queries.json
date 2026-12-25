@@ -61,6 +61,8 @@
     {"id": "create-hole", "query": "创建孔特征", "expect": "solidworks_create_hole_feature", "top1": true},
     {"id": "wizard-cn", "query": "创建异型孔特征", "expect": "solidworks_create_hole_wizard", "top1": true},
     {"id": "wizard-en", "query": "create ISO hole wizard", "expect": "solidworks_create_hole_wizard", "top1": true},
+    {"id": "advanced-hole-cn", "query": "创建高级孔特征", "expect": "solidworks_create_advanced_hole", "top1": true},
+    {"id": "advanced-hole-en", "query": "create ISO advanced hole", "expect": "solidworks_create_advanced_hole", "top1": true},
     {"id": "inspect-hole", "query": "读取模型上的孔位信息", "expect": "solidworks_inspect_hole_features", "top1": true},
     {"id": "rotary-motor", "query": "加一个恒速旋转马达", "expect": "solidworks_add_rotary_motor", "top1": true},
     {"id": "inspect-motion", "query": "检查运动算例定义", "expect": "solidworks_inspect_motion_studies", "top1": true},

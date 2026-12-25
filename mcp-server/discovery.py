@@ -19,8 +19,11 @@ _CONCEPTS: tuple[tuple[str, ...], ...] = (
     ("抽壳", "空心", "shell", "hollow"),
     ("阵列", "pattern"),
     ("镜像", "mirror"),
-    ("孔特征", "打孔", "开孔", "钻孔", "hole feature", "hole", "counterbore", "countersink"),
+    # “孔特征”也可能是“异型孔特征”或“高级孔特征”的后缀，通用建孔动作单独匹配。
+    ("孔特征", "hole", "counterbore", "countersink"),
+    ("创建孔特征", "打孔", "开孔", "钻孔", "hole feature"),
     ("异型孔向导", "异形孔向导", "异型孔", "异形孔", "孔向导", "标准孔", "攻丝孔", "螺纹孔", "hole wizard", "holewizard", "tapped hole"),
+    ("高级孔", "多段孔", "阶梯孔", "双面孔", "advanced hole", "advancedhole", "advancedhole2", "advholewzd", "stacked hole"),
     ("孔检查", "检查孔", "孔位", "hole inspection", "inspect hole"),
     ("审视模型", "审视当前模型", "模型审视", "review active", "review the active"),
     # 查询与测量
