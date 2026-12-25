@@ -201,13 +201,17 @@ def test_dispatch_cannot_claim_a_preexisting_pid(monkeypatch):
     assert metadata["started_by_cad_studio"] is False
 
 
-def test_context_closes_only_created_documents(monkeypatch):
+@pytest.mark.parametrize("path,dirty,should_close", [
+    ("", False, False), ("", True, False),
+    ("part.SLDPRT", True, False), ("part.SLDPRT", False, True),
+])
+def test_context_closes_only_saved_created_documents(monkeypatch, path, dirty, should_close):
     app = App()
     user = SimpleNamespace(GetTitle=lambda: "用户未保存零件", GetPathName=lambda: "")
     app.docs = [user]
     app.ActiveDoc = user
     monkeypatch.setattr(sw_session, "connect_solidworks", lambda **_: (app, user, {"started_by_cad_studio": False, "process_id": 7}))
-    created = SimpleNamespace(GetTitle=lambda: "本轮零件", GetPathName=lambda: "")
+    created = SimpleNamespace(GetTitle=lambda: "本轮零件", GetPathName=lambda: path, GetSaveFlag=lambda: dirty)
     def new(*args, **kwargs):
         app.docs.append(created)
         app.ActiveDoc = created
@@ -215,8 +219,8 @@ def test_context_closes_only_created_documents(monkeypatch):
     monkeypatch.setattr(sw_session, "new_document", new)
     with sw_session.SolidWorksSession() as session:
         session.new_part()
-    assert app.closed == ["本轮零件"]
-    assert app.docs == [user]
+    assert app.closed == (["本轮零件"] if should_close else [])
+    assert app.docs == ([user] if should_close else [user, created])
     assert app.exited is False
 
 
