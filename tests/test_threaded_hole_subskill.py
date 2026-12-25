@@ -48,7 +48,7 @@ def make_args(**overrides) -> argparse.Namespace:
         "hole_face": "top",
         "thread_class": "6H",
         "handedness": "right",
-        "visible_thread": "fallback",
+        "visible_thread": "never",
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -231,12 +231,100 @@ def test_visible_helix_preserves_pitch_and_stays_inside_hole() -> None:
     assert plan["segment_count"] == math.ceil(plan["turns"] * 32.0)
 
 
-def test_metadata_only_representation_is_not_verified() -> None:
-    """@brief 只有属性不能伪装成已验证螺纹表达。"""
-    with pytest.raises(RuntimeError, match="只有自定义属性"):
-        threaded.require_thread_representation({"representation": "metadata-only"})
+@pytest.mark.parametrize("representation", ["metadata-only", "visible-helix", "cosmetic-thread", "real-thread"])
+def test_unverified_representations_cannot_pass(representation):
+    with pytest.raises(RuntimeError, match="实体"):
+        threaded.require_thread_representation({"representation": representation})
 
-    assert threaded.require_thread_representation({"representation": "real-thread"}) == "real-thread-verified"
+
+def test_default_skips_debug_sketch_and_legacy_fallback_does_not_enable_it(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["script"])
+    assert threaded.build_params(threaded.parse_args()).visible_thread_mode == "never"
+    assert threaded.build_params(make_args(visible_thread="fallback")).visible_thread_mode == "never"
+
+
+def test_required_thread_setting_failure_stops_before_creation(monkeypatch):
+    class NoPitch(FakeThreadData):
+        @property
+        def Pitch(self):
+            return .001
+
+    model = FakeThreadModel()
+    model.FeatureManager.data = NoPitch()
+    model.FeatureManager.CreateFeature = lambda *_: pytest.fail("invalid thread settings must stop the write")
+    monkeypatch.setattr(threaded, "locate_hole_mouth_edge", lambda *_a, **_kw: (FakeThreadEdge(), (0, 0, 0)))
+    with pytest.raises(RuntimeError, match="Pitch"):
+        threaded.add_real_thread_feature(model, threaded.build_params(make_args()))
+
+
+@pytest.mark.parametrize("through", [False, True])
+def test_rebuilt_thread_definition_and_volume_are_required(through):
+    params = threaded.build_params(make_args(through=through))
+    data = SimpleNamespace(Type="Metric Tap", Size="M6x1.0", Pitch=.001, ThreadMethod=0,
+                           RightHanded=True, BlindDepth=.012, EndCondition=int(through), Revolutions=16)
+    feature = FakeTreeFeature("螺纹线1", "SweepThread")
+    feature.GetDefinition = lambda: data
+    feature.IsSuppressed = lambda: False
+    model = FakeTreeModel(feature)
+    model.FeatureByName = lambda name: feature if name == "螺纹线1" else None
+    refs = {}
+    threaded._remember(refs, "thread", feature)
+    for removed in [0, -1, math.inf, math.nan]:
+        with pytest.raises(RuntimeError, match="体积"):
+            threaded._verify_thread(model, params, refs, removed)
+    evidence = threaded._verify_thread(model, params, refs, 18.0)
+    assert threaded.require_thread_representation(evidence) == "real-thread-verified"
+    assert evidence["thread_depth_mm"] == params.thread_depth_mm
+    data.Type = r"C:\Thread Profiles\Metric Tap.SLDLFP"
+    assert threaded._verify_thread(model, params, refs, 18.0)["pitch_mm"] == 1.0
+    for attr, wrong in [("Pitch", .002), ("Size", "M8x1.25"), ("RightHanded", False),
+                        ("EndCondition", 1 - int(through)), ("ThreadMethod", 1),
+                        ("Revolutions" if through else "BlindDepth", 1)]:
+        old = getattr(data, attr)
+        setattr(data, attr, wrong)
+        with pytest.raises(RuntimeError, match="规格"):
+            threaded._verify_thread(model, params, refs, 18.0)
+        setattr(data, attr, old)
+    feature.IsSuppressed = lambda: True
+    with pytest.raises(RuntimeError, match="特征"):
+        threaded._verify_thread(model, params, refs, 18.0)
+
+
+def test_template_cannot_accept_cosmetic_even_if_mapped_as_thread():
+    feature = FakeTreeFeature("装饰螺纹线1", "CosmeticThread")
+    refs = {}
+    threaded._remember(refs, "thread", feature)
+    item = threaded.collect_thread_feature_evidence(FakeTreeModel(feature), refs, 0)
+    assert not item["has_real_thread"]
+    with pytest.raises(RuntimeError, match="实体"):
+        threaded.require_thread_representation(item)
+
+
+@pytest.mark.parametrize("visible_mode", ["fallback", "always", "never"])
+def test_no_fallback_or_output_on_failed_native_thread(monkeypatch, tmp_path, visible_mode):
+    model = SimpleNamespace(SketchManager=SimpleNamespace(ActiveSketch=SimpleNamespace(Name="草图2")),
+                            ForceRebuild3=lambda _: True)
+    session = SimpleNamespace(sw=SimpleNamespace(GetDocuments=lambda: []), new_part=lambda: model)
+    monkeypatch.setattr(threaded, "SolidWorksSession", lambda **kw: session)
+    monkeypatch.setattr(threaded, "sketch", lambda *args: nullcontext("草图1"))
+    monkeypatch.setattr(threaded, "sketch_rectangle", lambda *args: object())
+    monkeypatch.setattr(threaded, "sketch_circle", lambda *args: object())
+    monkeypatch.setattr(threaded, "fully_define_sketch", lambda *args: {"status": "pass"})
+    monkeypatch.setattr(threaded, "verify_circle_profile", lambda *args: None)
+    monkeypatch.setattr(threaded, "extrude_boss", lambda *a, **kw: FakeTreeFeature("凸台1", "Boss"))
+    monkeypatch.setattr(threaded, "create_offset_plane", lambda *args: "基准面1")
+    monkeypatch.setattr(threaded, "cut_hole_from_sketch", lambda *a, **kw: FakeTreeFeature("切除1", "Cut"))
+    monkeypatch.setattr(threaded, "_volume_mm3", lambda *a: 1000.0)
+    monkeypatch.setattr(threaded, "add_visible_thread_helix", lambda *a: pytest.fail("no fallback"))
+
+    def fail(*args):
+        raise RuntimeError("missing profile")
+
+    monkeypatch.setattr(threaded, "add_real_thread_feature", fail)
+    with pytest.raises(RuntimeError, match="missing profile"):
+        threaded.create_threaded_hole_block(threaded.build_params(make_args(visible_thread=visible_mode)),
+                                            tmp_path, "demo")
+    assert not list(tmp_path.iterdir())
 
 
 def test_cosmetic_thread_is_detected_as_cut_subfeature() -> None:

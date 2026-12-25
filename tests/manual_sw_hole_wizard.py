@@ -99,6 +99,15 @@ def _recheck(model, wizard, request, created):
               "sketch_quality": quality, "cylindrical_walls_mm": _check_walls(model, read, measured)}
     if kind == "countersink":
         result["conical_walls_xy_mm_angle_deg"] = _check_cones(model, read, measured)
+    if kind == "tapped":
+        from scripts.sw_modeled_thread import verify_threads
+        records = verify_threads(model, created["modeled_threads"])
+        expected = request["thread_depth_mm"] if not end else 20.0
+        _require(len(records) == len(CENTERS) and all(
+            t["volume_removed_mm3"] > 0 and abs(t["depth_mm"] - expected) <= .001
+            and t["feature_type"] == "SweepThread" and t["flank_faces"] >= 2 for t in records),
+            "实体内螺纹数量、轴向长度或牙面不符")
+        result["modeled_threads"] = records
     return result
 
 

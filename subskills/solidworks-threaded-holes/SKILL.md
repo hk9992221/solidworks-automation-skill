@@ -1,36 +1,31 @@
 ---
 name: solidworks-threaded-holes
-description: SolidWorks ISO 公制内螺纹孔自动化子技能。用于创建和审查 M3-M12 粗牙或用户明确底孔的自定义公制内螺纹，覆盖攻丝底孔、盲孔/贯穿孔、孔口倒角、右旋/左旋、ThreadFeatureData/CosmeticThread 降级和交付证据。用户要求 Hole Wizard、修改现有零件、外螺纹、英制/管螺纹或显式牙型时也应读取本技能，但这些能力必须按路线图标为 pilot 或人工复核，不得宣称已稳定实现。
+description: 生成 ISO 公制实体内螺纹孔样件，覆盖攻丝底孔、盲孔和贯穿孔、孔口倒角、右旋和左旋、Metric Tap 切削及几何复核。原生异型孔向导、高级孔、外螺纹和管螺纹需分别核对支持范围。
 ---
 
 # SolidWorks Threaded Holes
 
-多段高级孔中的直攻丝或锥管攻丝按 [高级孔说明](../../references/advanced-hole.md) 使用 `tapped` 或 `tapered_tap`。用户要求原生异型孔攻丝规格时，使用 [根工具的 ISO 向导](../../references/native-parametric-modeling.md)，传入 `hole_type=tapped`。盲孔同时给出底孔和螺纹深度。需要真实螺旋牙型时再考虑下方 Thread 模板。不得因向导失败而自动换用该模板。下方验证记录只对应上游历史版本，本 Fork 变更须复验。
+默认切削实体螺旋牙型。缺少螺纹轮廓、特征创建失败、重建失败或实体证据不足时停止，不允许改用装饰螺纹、3D 草图或自定义属性交付。
 
-## 先判定能力等级
+## 选择入口
 
-当前稳定脚本是 `scripts/create_threaded_hole_template.py`，它在新建矩形样件上生成 ISO 公制内螺纹孔。
+- 新建单孔样件使用 `scripts/create_threaded_hole_template.py`。内置 M3、M4、M5、M6、M8、M10 和 M12 粗牙规格。表外公制规格要求明确 `--tap-drill` 且本机有匹配的轮廓。
+- 当前零件的标准孔按 [ISO 异型孔向导](../../references/native-parametric-modeling.md) 执行。多段孔按 [高级孔说明](../../references/advanced-hole.md) 执行。不要把新建样件当作现有零件改孔的替代方案。
+- 外螺纹、英制及管螺纹、多头螺纹、钻尖与退刀槽的支持范围见 [扩展路线图](references/threaded-hole-roadmap.md)。
 
-- `verified`：M3/M4/M5/M6/M8/M10/M12 粗牙内螺纹，盲孔或真正 `Through All` 底孔，孔口倒角，右旋/左旋，公差属性，真实 `Metric Tap` Thread 特征，STEP 和审查证据。已在 SolidWorks 2026 实测盲孔与贯穿孔。
-- `reviewed`：表外 ISO 公制规格；必须由用户显式提供 `--tap-drill`，不得猜测底孔。
-- `pilot`：对现有零件定位并改孔、Hole Wizard/Advanced Hole、外螺纹、英制/UN/UNF/NPT/BSP、多头螺纹、显式牙型与钻尖/退刀槽。执行前读取 [扩展路线图](references/threaded-hole-roadmap.md)。
+## 样件工作流
 
-## 稳定工作流
-
-1. 从仓库根目录运行 `python scripts/sw_preflight.py`。
-2. 确认螺纹规格、内/外螺纹、公差等级、旋向、盲孔/贯穿、螺纹深度、底孔深度、孔位和是否要求真实牙型。
-3. 在 COM 前校验所有值为有限数，底孔小于公称直径，螺纹深度不超过底孔/零件厚度，孔位保留螺纹大径和倒角边界。
-4. 先创建真实底孔几何：盲孔用 `swEndCondBlind=0`，贯穿孔必须用 `swEndCondThroughAll=1`，不得用“板厚 + 1 mm”盲孔伪装。
-5. 按圆心、半径和入口面枚举圆边，不依赖 `Edge1` 或屏幕坐标。
-6. 尝试真实 Thread：`Type="Metric Tap"`，平面圆边使用选择标记 `1`，不要把同一圆边写入 `StartEntity`，不要调用不存在的 `LoadReferences`，不要用公称直径覆盖底孔圆柱直径。
-7. Thread 失败时尝试 `InsertCosmeticThread3`；贯穿装饰螺纹用 `swEndConditionThrough=2`。COM 返回非空不等于持久化成功，必须重建后遍历特征树。
-8. 只有真实/装饰螺纹均未留在特征树时，`--visible-thread fallback` 才创建 3D 草图螺旋线。螺旋线允许小数圈以保持真实螺距；单独导出 `*_thread_evidence.bmp` 后将草图隐藏，避免污染标准预览。
-9. 创建孔口倒角，写入螺纹规格、底孔、深度、公差、旋向、终止条件和最终表达状态。
-10. 隐藏参考平面，保存 SLDPRT，导出 STEP，运行 `sw_review.run_review()`，目视检查等轴测/三视图。
+1. 从仓库根目录运行 `python scripts/sw_preflight.py`。检查本机 Thread Profiles 中有 `Metric Tap.SLDLFP`。
+2. 核对螺纹规格、公差等级、旋向、盲孔或贯穿、螺纹深度、底孔深度及孔位。
+3. 检查底孔直径小于公称直径，螺纹深度不超过底孔深度，孔位留有螺纹大径和倒角边界。
+4. 定深盲孔使用 `swEndCondBlind`，贯穿孔使用 `swEndCondThroughAll`。按圆心、半径和入口面定位孔口圆边。
+5. 用选择标记 1 选择平面圆边并设置 `IThreadFeatureData.Edge`。切削 `Metric Tap` 实体螺纹，保留原生名称。
+6. 重建后核对实体切削体积、原生特征、轮廓、旋向、尺寸、螺距和深度。倒角后再次检查特征和定义。
+7. 保存零件、导出 STEP 和审查图，核对下方交付证据。公差等级只写入属性，制造公差和退刀量另行复核。
 
 ## 模板用法
 
-默认 M6×1 右旋 6H 盲孔：
+默认示例为 M6×1 右旋 6H 盲孔。
 
 ```powershell
 python subskills/solidworks-threaded-holes/scripts/create_threaded_hole_template.py `
@@ -38,7 +33,7 @@ python subskills/solidworks-threaded-holes/scripts/create_threaded_hole_template
   --output-dir C:\CADAutomationWorkbench\solidworks_threaded_hole_output
 ```
 
-M8×1 表外细牙、左旋、贯穿孔：
+下面的 M8×1 左旋贯穿孔示例指定了表外细牙底孔。
 
 ```powershell
 python subskills/solidworks-threaded-holes/scripts/create_threaded_hole_template.py `
@@ -50,11 +45,11 @@ python subskills/solidworks-threaded-holes/scripts/create_threaded_hole_template
   --output-dir C:\CADAutomationWorkbench\m8x1_lh_output
 ```
 
-`--visible-thread` 支持 `fallback`（默认）、`always` 和 `never`。正常交付保持 `fallback`；调试螺旋线时才使用 `always`。
+`--visible-thread` 默认为 `never`。仅调试时使用 `always`，在实体螺纹通过初检后附加 3D 草图。旧值 `fallback` 按 `never` 处理。
 
 ## 交付与验证
 
-必须生成：
+检查以下输出文件。
 
 - `*.SLDPRT`
 - `*.step`
@@ -63,11 +58,11 @@ python subskills/solidworks-threaded-holes/scripts/create_threaded_hole_template
 - `*_isometric.bmp` 及三视图
 - 仅在创建可见螺旋线时生成 `*_thread_evidence.bmp`
 
-`*_parameters.json` 中必须同时检查 `thread_attempts`、`thread_evidence` 和 `thread_status`。只有下列条件同时满足才可交付：
+`*_parameters.json` 中必须同时检查 `thread_attempts`、`thread_evidence` 和 `thread_status`。所有条件均满足才可交付。
 
 - `has_tap_drill_cut=true` 且 `has_mouth_chamfer=true`。
-- `representation` 为 `real-thread`、`cosmetic-thread` 或可解释的 `visible-helix`；`metadata-only` 必须阻断模板交付。
+- `thread_status=real-thread-verified`，`representation=real-thread`，`has_real_thread=true`，`removed_volume_mm3` 为有限正值。
 - review 的 `expected_outputs_exist` 和 `previews_not_blank` 为 `true`。
 - 标准预览不显示参考平面，不出现穿透实体的 3D 草图虚线，孔位和倒角正确。
 
-详细实测接口、故障原因和官方文档链接见 [螺纹孔实测经验](references/threaded-hole-lessons.md)；未实现能力和验收门槛见 [扩展路线图](references/threaded-hole-roadmap.md)。
+详细实测接口、故障原因和官方文档链接见 [螺纹孔实测经验](references/threaded-hole-lessons.md)。未实现能力和验收门槛见 [扩展路线图](references/threaded-hole-roadmap.md)。

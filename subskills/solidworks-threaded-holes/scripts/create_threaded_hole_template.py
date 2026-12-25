@@ -1,9 +1,8 @@
 """
 @file create_threaded_hole_template.py
-@brief 生成带内螺纹孔表达的 SolidWorks 样件。
+@brief 生成具有实体内螺纹的 SolidWorks 样件。
 
-默认创建 M6x1 内螺纹盲孔：真实攻丝底孔 + 孔口倒角 + 属性 + 可见螺旋线。
-真实 Thread / CosmeticThread 特征会先尝试，失败时自动降级，不阻断可审查模型交付。
+默认创建 M6x1 内螺纹盲孔。实体螺纹创建或复验失败即停止，无装饰螺纹或草图降级。
 """
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ import math
 import re
 import sys
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -39,9 +38,6 @@ SW_FM_SWEEP_THREAD = 87
 SW_THREAD_METHOD_CUT = 0
 SW_THREAD_END_BLIND = 0
 SW_THREAD_END_REVOLUTIONS = 1
-SW_COSMETIC_STANDARD_ISO = 8
-SW_COSMETIC_END_BLIND = 0
-SW_COSMETIC_END_THROUGH = 2
 SW_END_COND_BLIND = 0
 SW_END_COND_THROUGH_ALL = 1
 
@@ -244,9 +240,16 @@ def _native_name(obj) -> str:
     return name
 
 
+def _feature_type(feature):
+    kind = str(get_com_member(feature, "GetTypeName2") or "")
+    if kind == "ICE":
+        return str(get_com_member(feature, "GetTypeName", default=None) or kind)
+    return kind
+
+
 def _remember(feature_map, role, feature):
     name = _native_name(feature)
-    kind = str(get_com_member(feature, "GetTypeName2") or "")
+    kind = _feature_type(feature)
     if not kind:
         raise RuntimeError(f"无法回读特征类型: {name}")
     feature_map[role] = {"name": name, "type": kind}
@@ -376,16 +379,13 @@ def add_hole_mouth_chamfer(model, params: ThreadedHoleParams):
 
 
 def add_real_thread_feature(model, params: ThreadedHoleParams):
-    """@brief 尝试添加 SolidWorks 真实 Thread 特征。"""
+    """@brief 创建 SolidWorks 原生 Thread 特征，必要参数设置失败时停止。"""
     edge, _center = locate_hole_mouth_edge(model, params, select=False)
     thread_data = model.FeatureManager.CreateDefinition(SW_FM_SWEEP_THREAD)
     if thread_data is None:
         raise RuntimeError("CreateDefinition(swFmSweepThread) 返回 None")
 
-    try:
-        thread_data.InitializeThreadData()
-    except Exception as exc:
-        print(f"WARN InitializeThreadData 跳过: {exc}")
+    thread_data.InitializeThreadData()
 
     clear(model)
     if not edge.Select2(False, 1):
@@ -403,45 +403,21 @@ def add_real_thread_feature(model, params: ThreadedHoleParams):
         ("ThreadMethod", SW_THREAD_METHOD_CUT),
         ("EndCondition", end_condition),
         end_value,
-        ("Pitch", mm(params.pitch_mm)),
         ("Size", params.thread_label),
         ("PitchOverride", True),
+        ("Pitch", mm(params.pitch_mm)),
         ("DiameterOverride", False),
         ("RightHanded", params.right_handed),
     ):
         try:
             setattr(thread_data, attr, value)
-            print(f"  {attr}={value}")
         except Exception as exc:
-            print(f"WARN 设置 {attr} 失败: {exc}")
+            raise RuntimeError(f"设置实体螺纹 {attr} 失败: {exc}") from exc
 
     feature = model.FeatureManager.CreateFeature(thread_data)
     if feature is None:
         raise RuntimeError("CreateFeature(ThreadFeatureData) 返回 None")
     return assert_feature(feature, f"{params.thread_label} 真实内螺纹")
-
-
-def add_cosmetic_thread_feature(model, params: ThreadedHoleParams):
-    """@brief 添加 SolidWorks Cosmetic Thread 螺纹表达。"""
-    edge = select_hole_mouth_edge(model, params)
-    clear(model)
-    if not edge.Select2(False, 0):
-        raise RuntimeError("选择孔口圆边失败，无法创建 Cosmetic Thread")
-    end_condition = SW_COSMETIC_END_THROUGH if params.through_hole else SW_COSMETIC_END_BLIND
-    hand_note = "RH" if params.right_handed else "LH"
-    feature = model.FeatureManager.InsertCosmeticThread3(
-        SW_COSMETIC_STANDARD_ISO,
-        "Tapped Hole",
-        params.thread_label,
-        mm(params.nominal_diameter_mm),
-        end_condition,
-        mm(params.thread_depth_mm),
-        f"{params.thread_label} - {params.thread_class} {hand_note}",
-    )
-    if feature is None:
-        raise RuntimeError("InsertCosmeticThread3 返回 None")
-    clear(model)
-    return assert_feature(feature, f"{params.thread_label} 装饰螺纹")
 
 
 def visible_helix_plan(params: ThreadedHoleParams) -> dict:
@@ -524,7 +500,7 @@ def write_thread_properties(model, params: ThreadedHoleParams, thread_status: st
     manager.Add3("孔终止条件", 30, "through" if params.through_hole else "blind", 2)
     manager.Add3("螺纹状态", 30, thread_status, 2)
     manager.Add3("可见螺纹螺旋线", 30, f"{visible_segments} segments", 2)
-    manager.Add3("螺纹建模说明", 30, "底孔和孔口倒角为真实几何；Thread/CosmeticThread 失败时以属性和 3D 螺旋线表达。", 2)
+    manager.Add3("螺纹建模说明", 30, "使用 Metric Tap 实体切削内螺纹，公差等级为标注属性。", 2)
 
 
 def build_params(args) -> ThreadedHoleParams:
@@ -577,9 +553,11 @@ def build_params(args) -> ThreadedHoleParams:
     handedness = str(getattr(args, "handedness", "right")).strip().lower()
     if handedness not in {"right", "left"}:
         raise ValueError("handedness 必须为 right 或 left")
-    visible_thread_mode = str(getattr(args, "visible_thread", "fallback")).strip().lower()
-    if visible_thread_mode not in {"fallback", "always", "never"}:
-        raise ValueError("visible_thread 必须为 fallback、always 或 never")
+    visible_thread_mode = str(getattr(args, "visible_thread", "never")).strip().lower()
+    if visible_thread_mode == "fallback":  # Historical CLI spelling, no fallback is performed.
+        visible_thread_mode = "never"
+    if visible_thread_mode not in {"always", "never"}:
+        raise ValueError("visible_thread 必须为 always 或 never")
     return ThreadedHoleParams(
         thread_label=spec["label"],
         block_length_mm=block_length,
@@ -613,7 +591,7 @@ def collect_thread_feature_evidence(model, feature_map, visible_segments: int) -
             name = str(get_com_member(feature, "Name") or "")
             item = {
                 "name": name,
-                "type": str(get_com_member(feature, "GetTypeName2") or ""),
+                "type": _feature_type(feature),
             }
             if parent:
                 item["parent"] = parent
@@ -631,7 +609,7 @@ def collect_thread_feature_evidence(model, feature_map, visible_segments: int) -
             item["name"] == expected["name"] and item["type"] == expected["type"] for item in features
         ))
 
-    has_real = present("thread")
+    has_real = present("thread") and feature_map["thread"]["type"] in {"SweepThread", "Thread"}
     has_cosmetic = present("cosmetic")
     has_visible = visible_segments > 0 and present("helix")
     representation = "real-thread" if has_real else "cosmetic-thread" if has_cosmetic else "visible-helix" if has_visible else "metadata-only"
@@ -648,14 +626,53 @@ def collect_thread_feature_evidence(model, feature_map, visible_segments: int) -
 
 
 def require_thread_representation(evidence: dict) -> str:
-    """@brief 要求重建后存在真实、装饰或证据螺旋线之一。"""
-    representation = str(evidence.get("representation") or "metadata-only")
-    if representation == "metadata-only":
-        raise RuntimeError(
-            "重建后未找到 Thread、CosmeticThread 或可见螺旋线；"
-            "只有自定义属性不得标记为已验证交付"
-        )
-    return f"{representation}-verified"
+    """@brief 仅接受原生 Thread 以及对应的实体切削证据。"""
+    if evidence.get("representation") != "real-thread" or not evidence.get("has_real_thread"):
+        raise RuntimeError("重建后未找到实体 Thread 特征，停止交付")
+    removed = evidence.get("removed_volume_mm3")
+    if removed is None or not math.isfinite(removed) or removed <= 0:
+        raise RuntimeError("缺少实体螺纹切削体积证据，停止交付")
+    return "real-thread-verified"
+
+
+def _volume_mm3(model):
+    """Measure a single solid before the cut and again before any chamfer."""
+    bodies = list(get_com_member(model, "GetBodies2", SW_SOLID_BODY, False) or ())
+    if len(bodies) != 1:
+        raise RuntimeError("螺纹样件必须只有一个实体")
+    volume = float(get_com_member(bodies[0], "GetMassProperties", 1.0)[3]) * 1e9
+    if not math.isfinite(volume) or volume <= 0:
+        raise RuntimeError("无法核对螺纹样件的实体体积")
+    return volume
+
+
+def _verify_thread(model, params, feature_map, removed_volume_mm3, visible_segments=0):
+    evidence = collect_thread_feature_evidence(model, feature_map, visible_segments)
+    evidence["removed_volume_mm3"] = removed_volume_mm3
+    require_thread_representation(evidence)
+    feature = model.FeatureByName(feature_map["thread"]["name"])
+    if (feature is None or _feature_type(feature) != feature_map["thread"]["type"]
+            or get_com_member(feature, "IsSuppressed")):
+        raise RuntimeError("未找到原始实体螺纹特征")
+    data = get_com_member(feature, "GetDefinition")
+    if data is None:
+        raise RuntimeError("无法回读实体螺纹定义")
+    profile, size = str(data.Type), str(data.Size)
+    profile_name = PureWindowsPath(profile).name.casefold().removesuffix(".sldlfp")
+    spec = resolve_thread_spec(size, params.tap_drill_diameter_mm)
+    pitch = float(data.Pitch) * 1000
+    depth = float(data.Revolutions) * pitch if params.through_hole else float(data.BlindDepth) * 1000
+    right_handed = bool(data.RightHanded)
+    end = SW_THREAD_END_REVOLUTIONS if params.through_hole else SW_THREAD_END_BLIND
+    if (profile_name != "metric tap" or int(data.ThreadMethod) != SW_THREAD_METHOD_CUT
+            or int(data.EndCondition) != end or right_handed != params.right_handed
+            or not math.isclose(spec["nominal_mm"], params.nominal_diameter_mm, abs_tol=1e-6)
+            or not math.isclose(spec["pitch_mm"], params.pitch_mm, abs_tol=1e-6)
+            or not math.isclose(pitch, params.pitch_mm, abs_tol=1e-6)
+            or not math.isclose(depth, params.thread_depth_mm, abs_tol=1e-6)):
+        raise RuntimeError("实体螺纹规格、旋向、螺距或深度不符，停止交付")
+    evidence.update(profile=profile, size=size, pitch_mm=pitch, thread_depth_mm=depth, right_handed=right_handed)
+    return evidence
 
 
 def create_threaded_hole_block(params: ThreadedHoleParams, output_dir: Path, basename: str):
@@ -703,39 +720,24 @@ def create_threaded_hole_block(params: ThreadedHoleParams, output_dir: Path, bas
     )
     _remember(feature_map, "tap_drill", cut_feature)
 
-    thread_attempts = []
-    try:
-        real = add_real_thread_feature(model, params)
-    except Exception as exc:
-        thread_attempts.append({"method": "ThreadFeatureData", "result": "failed", "error": str(exc)})
-        print(f"WARN 真实 Thread 特征失败，尝试 Cosmetic Thread: {exc}")
-        try:
-            cosmetic = add_cosmetic_thread_feature(model, params)
-        except Exception as cosmetic_exc:
-            thread_attempts.append({"method": "CosmeticThread", "result": "failed", "error": str(cosmetic_exc)})
-            print(f"WARN Cosmetic Thread 也失败，降级为属性和可见螺旋线: {cosmetic_exc}")
-
-        else:
-            _remember(feature_map, "cosmetic", cosmetic)
-            thread_attempts.append({"method": "CosmeticThread", "result": "created"})
-    else:
-        _remember(feature_map, "thread", real)
-        thread_attempts.append({"method": "ThreadFeatureData", "result": "created"})
-
+    if not model.ForceRebuild3(False):
+        raise RuntimeError("攻丝底孔重建失败")
+    before = _volume_mm3(model)
+    real = add_real_thread_feature(model, params)
+    _remember(feature_map, "thread", real)
     if not model.ForceRebuild3(False):
         raise RuntimeError("螺纹创建后重建失败")
-    preliminary_evidence = collect_thread_feature_evidence(model, feature_map, visible_segments=0)
-    should_add_visible = params.visible_thread_mode == "always" or (
-        params.visible_thread_mode == "fallback"
-        and preliminary_evidence["representation"] == "metadata-only"
-    )
+    removed_volume_mm3 = before - _volume_mm3(model)
+    _verify_thread(model, params, feature_map, removed_volume_mm3)
+    thread_attempts = [{"method": "ThreadFeatureData", "result": "created"}]
+    should_add_visible = params.visible_thread_mode == "always"
     visible_segments = add_visible_thread_helix(model, params, feature_map) if should_add_visible else 0
     _remember(feature_map, "mouth_chamfer", add_hole_mouth_chamfer(model, params))
 
     set_document_appearance(model, "silver")
     if not model.ForceRebuild3(False):
         raise RuntimeError("孔口倒角后重建失败")
-    thread_evidence = collect_thread_feature_evidence(model, feature_map, visible_segments)
+    thread_evidence = _verify_thread(model, params, feature_map, removed_volume_mm3, visible_segments)
     if not thread_evidence["has_tap_drill_cut"] or not thread_evidence["has_mouth_chamfer"]:
         raise RuntimeError("重建后未找到攻丝底孔切除或孔口倒角，停止交付")
     thread_status = require_thread_representation(thread_evidence)
@@ -808,15 +810,15 @@ def parse_args():
     parser.add_argument("--pilot-depth", type=float, help="底孔深度 mm；不传则按螺纹深度和厚度估算。")
     parser.add_argument("--thread-depth", type=float, help="螺纹深度 mm；不传默认约 2D。")
     parser.add_argument("--mouth-chamfer", type=float, default=0.6, help="孔口 45 度倒角距离 mm。")
-    parser.add_argument("--through", action="store_true", help="使用 Through All 生成贯穿底孔并使用贯穿装饰螺纹。")
+    parser.add_argument("--through", action="store_true", help="生成贯穿底孔，默认在整个板厚上切削实体螺纹。")
     parser.add_argument("--hole-face", choices=sorted(FACE_CONFIGS), default="top", help="打孔面，默认 top；也可选 front/right。")
     parser.add_argument("--thread-class", default="6H", help="内螺纹公差等级，默认 6H。")
     parser.add_argument("--handedness", choices=("right", "left"), default="right", help="螺纹旋向，默认右旋。")
     parser.add_argument(
         "--visible-thread",
         choices=("fallback", "always", "never"),
-        default="fallback",
-        help="3D 草图螺旋线策略：fallback 仅在 Thread/CosmeticThread 未持久化时创建。",
+        default="never",
+        help="实体螺纹验证通过后可用 always 附加调试草图。旧值 fallback 等同于 never。",
     )
     parser.add_argument("--basename", help="输出文件名前缀；不传则按螺纹规格生成。")
     parser.add_argument(

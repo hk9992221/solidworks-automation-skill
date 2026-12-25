@@ -82,10 +82,12 @@ def part():
         data.NearSideElementsCount = len(near.value)
         data.FarSideElementsCount = len(far.value)
         out.value = model.codes if model.codes is not None else [0] * (len(near.value) + len(far.value))
+        d1, d2 = (element.Diameter * 1000 for element in near.value)
         for x in (.03, -.03):
-            edges = [edge(x, 20, 11), edge(x, 14, 11), edge(x, 14, 6.6), edge(x, 3 if far.value else 0, 6.6)]
+            edges = [edge(x, 20, d1), edge(x, 14, d1), edge(x, 14, d2), edge(x, 3 if far.value else 0, d2)]
             if far.value:
-                edges += [edge(x, 3, 10), edge(x, 0, 10)]
+                d3 = far.value[0].Diameter * 1000
+                edges += [edge(x, 3, d3), edge(x, 0, d3)]
             model.faces.append(Obj(GetEdges=edges))
         return model.feature
 
@@ -208,22 +210,114 @@ def test_partial_execution_stops_and_rolls_out_of_access_selections(advanced, pa
         assert r["feature_created"] is None
 
 
-@pytest.mark.parametrize("kind,etype,fastener", [("countersink", 1, 140), ("tapped", 3, 147), ("tapered_tap", 4, 148)])
-def test_specialized_iso_interfaces_and_units(advanced, part, kind, etype, fastener):
+def test_countersink_interface_and_units(advanced, part):
     spec = request(False)
-    spec["near_side"][0].update(kind=kind)
-    if kind == "countersink":
-        spec["near_side"][0]["angle_deg"] = 90
+    spec["near_side"][0].update(kind="countersink", angle_deg=90)
     result = advanced.create_advanced_hole(part, **spec)
     assert result["status"] == "ok", result
     element = part.calls[0][0].value[0]
-    assert (element.ElementType, element.FastenerType, element.Standard) == (etype, fastener, 8)
-    if kind == "countersink":
-        assert element.Angle == pytest.approx(math.pi / 2) and element.AngleOverride
+    assert (element.ElementType, element.FastenerType, element.Standard) == (1, 140, 8)
+    assert element.Angle == pytest.approx(math.pi / 2) and element.AngleOverride
+
+
+@pytest.fixture
+def threads(advanced, monkeypatch):
+    jobs = []
+
+    def resolve(size):
+        if size != "M6":
+            raise ValueError("unsupported thread")
+        return dict(size="M6x1.0", pitch_mm=1, nominal_mm=6, drill_mm=5)
+
+    def model_threads(model, **job):
+        assert model.releases == [1] and model.SketchManager.ActiveSketch is None
+        jobs.append(job)
+        return [dict(feature_name=f"螺纹{len(jobs)}-{i}", volume_removed_mm3=8.2)
+                for i, _ in enumerate(job["points_mm"])]
+
+    api = Obj(resolve_metric=resolve, model_threads=model_threads, jobs=jobs)
+    monkeypatch.setattr(advanced, "_thread_api", lambda: api)
+    return api
+
+
+@pytest.mark.parametrize("side", ["near", "far", "through", "unmeasured"])
+def test_thread_mouth_and_depth_are_local_to_each_section(advanced, part, threads, side):
+    spec = request(side in ("near", "far"))
+    if side == "unmeasured":
+        del spec["thickness_mm"]
+    key = "far_side" if side == "far" else "near_side"
+    spec[key][-1].update(kind="tapped", diameter_mm=5)
+    result = advanced.create_advanced_hole(part, **spec)
+    assert result["status"] == "ok", result
+    assert len(result["modeled_threads"]) == 2
+    element = part.calls[0][int(side == "far")].value[-1]
+    assert (element.ElementType, element.FastenerType, element.CustomSizing) == (3, 147, 0)
+    job, = threads.jobs
+    if side == "far":
+        assert element.Equation == 3 and job["outward"] == [0, 0, -1]
+        assert job["points_mm"] == [[30, 18, 0], [-30, 18, 0]]
     else:
-        assert element.CustomSizing == 1
-        if kind == "tapped":
-            assert element.Equation == 3
+        assert job["outward"] == [0, 0, 1]
+        assert job["points_mm"] == [[30, 18, 14], [-30, 18, 14]]
+    assert job["depth_mm"] == {"near": 11, "far": 3, "through": 14, "unmeasured": None}[side]
+
+
+def test_oblique_multiple_starts_use_model_coordinates(advanced, threads):
+    spec = request()
+    spec["near_normal"] = (0, 3, 4)
+    spec["near_side"][0].update(kind="tapped", diameter_mm=5)
+    spec["far_side"].append(dict(kind="tapped", size="M6", diameter_mm=5, depth_mm=2))
+    first, last = advanced._thread_plan(advanced.validate_advanced_hole(**spec))
+    assert first["outward"] == [0, .6, .8]
+    assert first["points_mm"] == spec["positions_mm"] and first["depth_mm"] == 6
+    assert last["outward"] == [0, -.6, -.8]
+    assert last["points_mm"][0] == pytest.approx([30, 7.8, 6.4])
+
+
+@pytest.mark.parametrize("failure", ["tapered_tap", "unsupported", "wrong_minor", "no_edge", "overlap"])
+def test_unsupported_taps_stop_before_selections(advanced, part, threads, failure):
+    spec = request(False)
+    section = spec["near_side"][-1]
+    section.update(kind="tapped", diameter_mm=5)
+    if failure == "tapered_tap":
+        section["kind"] = "tapered_tap"
+    if failure == "unsupported":
+        section["size"] = "X"
+    if failure == "wrong_minor":
+        section["diameter_mm"] = 6
+    if failure == "no_edge":
+        spec["near_side"][0]["diameter_mm"] = 5
+    if failure == "overlap":
+        spec["near_side"][0]["diameter_mm"] = 5.1
+        spec["positions_mm"][1][0] = 24.5
+    r = advanced.create_advanced_hole(part, **spec)
+    assert r["status"] == "blocked" and r["stage"] == "preflight"
+    assert not part.calls and not part.rays and not threads.jobs
+
+
+@pytest.mark.parametrize("failure", ["cosmetic", "raise", "missing", "duplicate", "zero_volume"])
+def test_advanced_taps_cannot_succeed_with_just_a_drill(advanced, part, threads, failure):
+    spec = request(False)
+    spec["near_side"][-1].update(kind="tapped", diameter_mm=5)
+    if failure == "cosmetic":
+        def rebuild(_):
+            part.data.GetNearSideElements[-1].CustomSizing = 1
+            return True
+        part.ForceRebuild3 = rebuild
+
+    def fail(model, **job):
+        if failure == "raise":
+            raise RuntimeError("thread failed")
+        if failure == "missing":
+            return []
+        return [dict(feature_name="same" if failure == "duplicate" else str(i),
+                     volume_removed_mm3=0 if failure == "zero_volume" else 1) for i in (1, 2)]
+
+    threads.model_threads = fail
+    r = advanced.create_advanced_hole(part, **spec)
+    assert r["status"] == "review_required" and r["feature_created"] and not r["fully_defined"]
+    assert r["stage"] == ("verify" if failure == "cosmetic" else "model_threads")
+    assert len(part.calls) == 1 and not part.selected and not r["retryable"]
 
 
 def test_near_only_without_thickness_has_one_pick_and_an_empty_dispatch_array(advanced, part):

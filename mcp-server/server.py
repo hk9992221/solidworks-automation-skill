@@ -3844,7 +3844,9 @@ def solidworks_create_hole_wizard(params: SolidWorksHoleWizardInput) -> str:
     """Pilot: create native ISO Hole Wizard (异型孔向导) counterbore, countersink, clearance or tapped holes.
 
     Supply exact catalog size and model XYZ entry points on one planar face of a single solid.
-    Preserves the native name and checks the position sketch. No fallback to cuts, automatic retry or save.
+    Tapped holes create an ISO tap drill plus an actual right-hand Metric Tap SweepThread per point.
+    Supported coarse threads: M3/M4/M5/M6/M8/M10/M12. No cosmetic fallback or automatic retries.
+    Preserves the native name and checks the position sketch. Does not save.
     """
 
     def op():
@@ -3875,7 +3877,8 @@ def solidworks_create_advanced_hole(params: SolidWorksAdvancedHoleInput) -> str:
     """Pilot: create a native ISO Advanced Hole (高级孔) with stacked near and optional far side elements.
 
     Supply model XYZ entry points, the near face outward normal and ISO catalog sizes.
-    Order each side from the outside inward. No fallback to cuts, automatic retry or save.
+    Order each side from the outside inward. Tapped sections require the drill diameter and create
+    physical, right-hand Metric Tap threads. Tapered taps are blocked. No cosmetic fallback, retry or save.
     """
 
     def op():

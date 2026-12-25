@@ -29,11 +29,10 @@ _ELEMENTS = {
     "countersink": (1, 140, "ICountersinkElementData"),
     "straight": (2, 144, "IStraightElementData"),
     "tapped": (3, 147, "IStraightTapElementData"),
-    "tapered_tap": (4, 148, "ITaperedTapElementData"),
 }
 _ISO = 8
 _END = {"blind": 0, "through_all": 1, "up_to_next": 11}
-_OVERRIDE = {"counterbore", "countersink", "tapered_tap"}
+_OVERRIDE = {"counterbore", "countersink"}
 _TOL_M = 1e-6
 _TOL_MM = _TOL_M * 1000
 
@@ -41,6 +40,47 @@ _TOL_MM = _TOL_M * 1000
 def _require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def _thread_api():
+    if __package__:
+        from . import sw_modeled_thread
+    else:
+        import sw_modeled_thread
+    return sw_modeled_thread
+
+
+def _thread_plan(spec):
+    """Resolve all section starts in model space before creating the base feature."""
+    near, far = spec["near_side"], spec["far_side"]
+    _require(not any(e["kind"] == "tapered_tap" for e in near + far),
+             "尚不支持锥管实体螺纹，未创建高级孔")
+    positions, normal, thickness = spec["positions_mm"], spec["near_normal"], spec["thickness_mm"]
+    jobs = []
+    for stack, sign in ((near, 1), (far, -1)):
+        offset = 0.0
+        for index, section in enumerate(stack):
+            if section["kind"] == "tapped":
+                metric = _thread_api().resolve_metric(section["size"])
+                _require(abs(section["diameter_mm"] - metric["drill_mm"]) <= _TOL_MM,
+                         f'{metric["size"]} 需要直径 {metric["drill_mm"]} mm 的攻丝底孔')
+                if index:
+                    _require(abs(section["diameter_mm"] - stack[index-1]["diameter_mm"]) > _TOL_MM,
+                             "攻丝段与前段等径，缺少独立的螺纹起始圆边")
+                station = offset if sign == 1 else thickness - offset
+                depth = section["depth_mm"]
+                if depth is None and thickness is not None:
+                    depth = thickness - offset - sum(e["depth_mm"] for e in far)
+                    _require(depth > 0, "攻丝段长度无效")
+                jobs.append(dict(points_mm=[[v - station*n for v, n in zip(p, normal)] for p in positions],
+                                 outward=[sign*n for n in normal], spec=metric, depth_mm=depth))
+            offset += section["depth_mm"] or 0
+    if jobs:
+        widest = max(job["spec"]["nominal_mm"] for job in jobs)
+        for i, p in enumerate(positions):
+            _require(all(math.dist(p, other) > widest for other in positions[:i]),
+                     "孔距不足，实体螺纹可能相交")
+    return jobs
 
 
 @lru_cache(maxsize=1)
@@ -92,9 +132,8 @@ def _element(extension, spec, side):
         typed.AngleOverride = spec["angle_deg"] is not None
         if spec["angle_deg"] is not None:
             typed.Angle = math.radians(spec["angle_deg"])
-    elif kind in {"tapped", "tapered_tap"}:
-        # Tap drill diameter or tapered minor diameter with cosmetic thread.
-        typed.CustomSizing = 1
+    elif kind == "tapped":
+        typed.CustomSizing = 0  # swStraightTapHoleCustomSizing_TapDrillDiameter, no cosmetic thread
     data.DiameterOverride = True
     data.Diameter = spec["diameter_mm"] / 1000
     data.EndCondition = _END[spec["end_condition"]]
@@ -122,8 +161,8 @@ def _check_element(data, spec, side, typed=None):
     _require(read(data, "DiameterOverride"), f"{kind} 直径覆盖未生效")
     if kind in _OVERRIDE:
         _require(read(typed, "EndConditionOverride"), f"{kind} 终止条件覆盖未生效")
-    if kind in {"tapped", "tapered_tap"}:
-        _require(int(read(typed, "CustomSizing")) == 1, f"{kind} 螺纹底径选项不符")
+    if kind == "tapped":
+        _require(int(read(typed, "CustomSizing")) == 0, "直攻丝段必须采用无装饰螺纹的底孔")
     if kind == "tapped" and spec["depth_mm"] is not None:
         _require(int(read(typed, "Equation")) == 3, "直攻丝段未采用指定深度")
     measured = {**spec, "size": size, "element_type": element_type, "fastener_type": fastener}
@@ -261,17 +300,15 @@ def _geometry(feature, spec):
     near, far = spec["near_side"], spec["far_side"]
     for i, group in enumerate(rings):
         def check_ring(depth, item):
-            # Pipe taper's minor diameter is not the opening diameter.
-            target = None if item["kind"] == "tapered_tap" else item["diameter_mm"]
-            _require(any(abs(z - depth) <= _TOL_MM and (target is None or abs(d - target) <= _TOL_MM)
+            target = item["diameter_mm"]
+            _require(any(abs(z - depth) <= _TOL_MM and abs(d - target) <= _TOL_MM
                          for z, d in group), f"孔位 {i+1} 缺少深度 {depth:g} mm 的预期圆边")
 
         check_ring(0, near[0])
         if far:
             check_ring(thickness, far[0])
-        # Straight stepped bores have exact shoulder coordinates. Cone/tap
-        # transitions may include lead-ins. For those, use the typed definition.
-        if all(e["kind"] in {"counterbore", "straight"} for e in near + far):
+        # Verify the cylindrical tap drills before the Thread cuts interrupt their circular edges.
+        if all(e["kind"] in {"counterbore", "straight", "tapped"} for e in near + far):
             for stack, sign in ((near, 1), (far, -1)):
                 station = 0.0 if sign == 1 else thickness
                 for j, item in enumerate(stack):
@@ -300,7 +337,7 @@ def _geometry(feature, spec):
 
 
 def inspect_advanced_hole(model, feature, **request):
-    """Revalidate the native feature after a rebuild or after saving/reopening."""
+    """Inspect the base feature before threads. After cutting, use verify_threads on the saved records."""
     spec = validate_advanced_hole(**request)
     _require(_feature_type(feature) == "AdvHoleWzd", "返回特征不是原生高级孔 AdvHoleWzd")
     stacks = _read_stacks(model, feature, spec)
@@ -327,6 +364,7 @@ def create_advanced_hole(model, *, positions_mm, near_side, far_side=(), standar
     try:
         spec = validate_advanced_hole(positions_mm=positions_mm, near_side=near_side, far_side=far_side,
                                       standard=standard, near_normal=near_normal, thickness_mm=thickness_mm)
+        jobs = _thread_plan(spec)
         _require(read(model, "GetType") == 1 and len(read(model, "GetBodies2", 0, False) or ()) == 1,
                  "仅支持单实体零件")
         _require(read(model.SketchManager, "ActiveSketch") is None, "请先退出当前草图")
@@ -360,6 +398,18 @@ def create_advanced_hole(model, *, positions_mm, near_side, far_side=(), standar
         evidence = inspect_advanced_hole(model, feature, **spec)
         _require(all(evidence[k] == result[k] for k in ("feature_name", "sketch_name")),
                  "重建后特征或定位草图的名称变化")
+        if jobs:
+            result["stage"] = "model_threads"
+            records = result["modeled_threads"] = []
+            for job in jobs:
+                created = _thread_api().model_threads(model, **job)
+                _require(len(created) == len(points), "未完成全部孔位的实体螺纹")
+                records.extend(created)
+            names = {item["feature_name"] for item in records}
+            _require(all(names) and len(names) == len(records) and
+                     all(item["volume_removed_mm3"] > 0 for item in records), "实体螺纹特征或切除体积异常")
+            _require(model.ForceRebuild3(False) and len(read(model, "GetBodies2", 0, False) or ()) == 1
+                     and read(feature, "Name") == result["feature_name"], "实体螺纹重建后高级孔异常")
         result.update(evidence, status="ok", stage="complete")
     except Exception as exc:
         result["error"] = str(exc)

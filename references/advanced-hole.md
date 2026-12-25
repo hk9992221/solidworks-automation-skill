@@ -66,15 +66,33 @@
 | `counterbore` | 内六角圆柱头螺钉的柱形沉孔 | 使用显式直径与终止条件 |
 | `countersink` | 内六角平头沉头螺钉的锥形沉孔 | 可传夹角 `angle_deg`，省略时采用库角度 |
 | `straight` | 螺钉间隙直孔 | 直径可覆盖 |
-| `tapped` | 直攻丝孔 | 指定攻丝底径，使用装饰螺纹选项 |
-| `tapered_tap` | 锥管攻丝孔 | 指定小径，使用装饰螺纹选项 |
+| `tapped` | 公制内螺纹 | `diameter_mm` 为攻丝底径。按孔位和孔段切出实体螺旋牙型 |
+| `tapered_tap` | 锥管攻丝孔 | 暂不支持实体锥管螺纹，创建前返回 `blocked` |
 
-攻丝类型不会切出真实螺旋牙型。若要求真实牙型，请另行评估 [Thread 建模](../subskills/solidworks-threaded-holes/SKILL.md)。
+## 高级孔的实体螺纹
+
+指定 `tapped` 时，先用高级孔的直攻丝段创建无装饰螺纹的底孔，再从各段起始圆边切出原生 Thread 特征。段内螺纹覆盖整段圆柱孔壁。近端沿近面外法向的反方向切入，远端从背面反向切入。螺纹规格必须能匹配实体牙型，孔距须大于螺纹公称直径，螺纹段与前段不能等径。缺少可用牙型、没有起始圆边或切除失败时，工具不会改用装饰螺纹或螺旋线。
+
+以下参数已在 SW2024 SP0.1 的 20 mm 厚试板上通过建模、保存和重开复验。先从顶面切 Ø11 深 6 mm 的柱形沉孔，再从 Z = 14 mm 的台阶面开始，在 Ø5 mm 底孔中切出 M6 内螺纹。螺纹轴向长度为 14 mm。请按本机孔库和螺纹轮廓库核对规格。
+
+```json
+{
+  "params": {
+    "positions_mm": [[30, 18, 20]],
+    "thickness_mm": 20,
+    "near_side": [
+      {"kind": "counterbore", "size": "M6", "diameter_mm": 11, "depth_mm": 6},
+      {"kind": "tapped", "size": "M6", "diameter_mm": 5, "end_condition": "through_all"}
+    ]
+  }
+}
+```
 
 ## 结果检查
 
 - `ok` 要求逐段返回码均成功，特征为 `AdvHoleWzd`，重建后类型、名称、孔位、分段规格及定位草图检查通过。返回 `near_side`、`far_side`、`hole_count`、`sketch_quality` 和 `geometry`。后续编辑用实际 `feature_name`。
-- `geometry` 保存各孔位实际圆边的直径和沿孔轴距近端面的深度，单位 mm。纯直孔和柱形沉孔组合检查台阶位置。锥面、螺纹段的过渡形状另需剖视检查，程序主要核对其原生参数与开口圆边。定位点按模型到草图的坐标变换核对，自动补驱动尺寸后检查完全定义状态。边距、对称及孔距联动仍需按设计意图复查。
+- `geometry` 保存切削牙型前各孔位实际圆边的直径和沿孔轴距近端面的深度，单位 mm。直孔、攻丝底孔和柱形沉孔组合检查台阶位置。锥面和入口过渡形状另需剖视检查。定位点按模型到草图的坐标变换核对，自动补驱动尺寸后检查完全定义状态。边距、对称及孔距联动仍需按设计意图复查。
+- 含攻丝段时，`modeled_threads` 应对每个孔位的每个攻丝段各有一条记录，特征名互不重复，切除体积均大于零。螺纹生成后原有整圈圆边可能不再完整。保存重开后使用 `scripts.sw_modeled_thread.verify_threads(model, records)` 复查记录中的实体螺纹，`inspect_advanced_hole` 仅检查切削牙型前的高级孔本体。
 - `blocked` 表示未调用特征创建。先检查规格、选面、板厚和当前文档。`review_required` 表示需要检查现场，可能已创建部分特征。按 `stage`、`error`、`element_results` 和特征树排查。工具不会自动重试、保存或换成普通切除。
 
 ## SolidWorks 2024 / 2026 实机复验
@@ -98,3 +116,4 @@ python tests/manual_sw_advanced_hole.py --version 2024 --output-dir .\advanced-n
 - [IFeatureManager.AdvancedHole2](https://help.solidworks.com/2026/English/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IFeatureManager~AdvancedHole2.html)
 - [高级孔创建及多点定位官方示例](https://help.solidworks.com/2025/English/api/sldworksapi/Create_Advanced_Hole_Example_VB.htm)
 - [IAdvancedHoleFeatureData](https://help.solidworks.com/2026/English/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IAdvancedHoleFeatureData_members.html)
+- [直攻丝孔底径选项 swStraightTapHoleCustomSizing_e](https://help.solidworks.com/2026/english/api/swconst/SolidWorks.Interop.swconst~SolidWorks.Interop.swconst.swStraightTapHoleCustomSizing_e.html)

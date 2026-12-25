@@ -48,7 +48,7 @@ def part(monkeypatch, wizard):
     sm = Obj(ActiveSketch=None, AddToDB=False, FullyDefineSketch=lambda *a: calls.append(("solve", a)))
     sm.InsertSketch = lambda flag: setattr(sm, "ActiveSketch", None)
     sm.CreatePoint = lambda x, y, z: points.append(Obj(X=x, Y=y, Z=z)) or points[-1]
-    face = Obj(GetSurface=Obj(IsPlane=True), GetClosestPointOn=lambda x, y, z: (x, y, 0.01, 0, 0))
+    face = Obj(GetSurface=Obj(IsPlane=True), Normal=(0, 0, 1), GetClosestPointOn=lambda x, y, z: (x, y, 0.01, 0, 0))
     return Obj(FeatureManager=manager, SketchManager=sm, GetType=1, GetBodies2=lambda *a: [object()],
                ClearSelection2=lambda *a: True, EditSketch=lambda: setattr(sm, "ActiveSketch", sketch),
                Extension=Obj(SelectByID2=lambda *a: True), ForceRebuild3=lambda _: True,
@@ -96,50 +96,43 @@ def test_instant3d_must_reveal_the_real_type(wizard, part, kind, expected):
     assert run(wizard, part)["status"] == expected
 
 
-def _tap(part, through, fault=None):
+@pytest.mark.parametrize("through", [True, False])
+@pytest.mark.parametrize("fault", [None, "catalog", "drill", "wall", "thread", "missing"])
+def test_tap_requires_real_cuts_after_native_tap_drill(wizard, part, monkeypatch, through, fault):
     data = part.data
-    data.Type, data.FastenerType2, data.EndCondition = (33 if through else 31), 147, int(through)
-    data.FastenerType = "" if fault == "catalog" else "螺纹孔"
+    data.Type, data.FastenerType2, data.EndCondition = (25 if through else 22), 145, int(through)
+    data.FastenerType = "" if fault == "catalog" else "螺纹钻孔"
+    data.ThruHoleDiameter = data.HoleDiameter = .006 if fault == "drill" else .005
+    radius = .003 if fault == "wall" else .0025
+    part.feature.GetFaces = [Obj(GetSurface=Obj(IsCylinder=True,
+        CylinderParams=(x, .015, 0, 0, 0, -1, radius))) for x in (.020, .060)]
 
-    def create(*args):
-        part.calls.append(("tap", args))
-        # An uncreated tap has no readable diameter or writable thread depth.
-        data.Type = data.Type if fault == "variant" else (48 if through else 46)
-        data.ThreadEndCondition = 0 if fault == "end" else args[15]
-        data.TapDrillDepth, data.ThreadDepth = args[6], args[8]
-        data.ThruTapDrillDiameter = data.TapDrillDiameter = 0.005
-        data.ThreadDiameter = 0.004 if fault == "diameter" else 0.006
-        radius = .003 if fault == "wall" else .0025
-        part.feature.GetFaces = [Obj(GetSurface=Obj(IsCylinder=True,
-            CylinderParams=(x, .015, 0, 0, 0, -1, radius))) for x in (.020, .060)]
-        return part.feature
+    def cut(model, *, points_mm, outward, spec, depth_mm):
+        assert model is part and outward == [0, 0, 1] and spec["drill_mm"] == 5
+        assert depth_mm == (None if through else 11)
+        if fault == "thread":
+            raise RuntimeError("切削失败")
+        if fault == "missing":
+            return []
+        return [dict(feature_name=f"螺纹线{i}", depth_mm=depth_mm or 20) for i in range(len(points_mm))]
 
-    part.FeatureManager.HoleWizard5 = create
-
-
-def test_blind_tap_drill_and_thread_depth_are_distinct(wizard, part):
-    _tap(part, False)
-    result = run(wizard, part, hole_type="tapped", end_condition="blind", depth_mm=15, thread_depth_mm=11)
-    assert result["status"] == "ok", result
-    assert part.calls[0] == ("initialize", (4, 8, 147, "M6", 0))
-    assert part.data.TapDrillDepth == 0.015 and part.data.ThreadDepth == 0.011
-    assert part.calls[1][1][14:16] == (1, 0)
-
-
-@pytest.mark.parametrize("fault", [None, "catalog", "end", "diameter", "wall", "variant"])
-def test_native_through_tap_checks_thread_termination_and_cut_diameter(wizard, part, fault):
-    _tap(part, True, fault)
-    result = run(wizard, part, hole_type="tapped")
+    api = Obj(resolve_metric=lambda _: dict(drill_mm=5, nominal_mm=6), model_threads=cut)
+    monkeypatch.setattr(wizard, "_thread_api", lambda: api)
+    kwargs = {} if through else dict(end_condition="blind", depth_mm=15, thread_depth_mm=11)
+    result = run(wizard, part, hole_type="tapped", **kwargs)
     if fault == "catalog":
         assert result["status"] == "blocked" and len(part.calls) == 1
         return
-    assert [event for event, _ in part.calls] == ["initialize", "tap", "solve"]
-    args = part.calls[1][1]
-    assert len(args) == 27 and args[:5] == (4, 8, 147, "M6", 1)
-    assert args[6] == args[8] == -1 and args[14:16] == (1, 1)
-    assert result["status"] == ("review_required" if fault else "ok"), result
-    if not fault:
-        assert result["measurements"] == {"ThruTapDrillDiameter_mm": 5, "ThreadDiameter_mm": 6}
+    assert part.calls[0] == ("initialize", (2, 8, 145, "M6", int(through)))
+    assert [event for event, _ in part.calls] == ["initialize", "create", "solve"]
+    if fault:
+        assert result["status"] == "review_required" and result["feature_created"]
+        assert not result["fully_defined"]
+    else:
+        assert result["status"] == "ok" and result["thread_representation"] == "modeled"
+        assert len(result["modeled_threads"]) == 2
+        if not through:
+            assert data.HoleDepth == .015 and result["measurements"]["ThreadDepth_mm"] == 11
 
 
 @pytest.mark.parametrize("failure", ["reference", "missing_point", "displacement", "unsolved", "rebuild", "type", "size"])
