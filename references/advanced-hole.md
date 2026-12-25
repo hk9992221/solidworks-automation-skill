@@ -1,6 +1,6 @@
 # 原生高级孔 Advanced Hole
 
-使用 `solidworks_create_advanced_hole` 在活动零件中创建一个可编辑的 `AdvHoleWzd` 特征。适用于单面多段阶梯孔、正反面都有沉孔的通孔，以及含沉头和攻丝段的组合孔。保留 SolidWorks 原生特征名及定位草图名。这是试用功能，已做离线模拟，尚需使用目标机器上的孔库和 SolidWorks 实测。
+使用 `solidworks_create_advanced_hole` 在活动零件中创建一个可编辑的 `AdvHoleWzd` 特征。适用于单面多段阶梯孔、正反面都有沉孔的通孔，以及含沉头和攻丝段的组合孔。保留 SolidWorks 原生特征名及定位草图名。以下单面和双面四孔板已在中文 SolidWorks 2024 SP0.1 上通过保存、只读重开和几何复验，特征树显示“高级异型孔1”。其他规格和版本仍需实测。
 
 ## 先选对工具
 
@@ -77,18 +77,18 @@
 - `geometry` 保存各孔位实际圆边的直径和沿孔轴距近端面的深度，单位 mm。纯直孔和柱形沉孔组合检查台阶位置。锥面、螺纹段的过渡形状另需剖视检查，程序主要核对其原生参数与开口圆边。定位点按模型到草图的坐标变换核对，自动补驱动尺寸后检查完全定义状态。边距、对称及孔距联动仍需按设计意图复查。
 - `blocked` 表示未调用特征创建。先检查规格、选面、板厚和当前文档。`review_required` 表示需要检查现场，可能已创建部分特征。按 `stage`、`error`、`element_results` 和特征树排查。工具不会自动重试、保存或换成普通切除。
 
-## SolidWorks 2026 实机复验
+## SolidWorks 2024 / 2026 实机复验
 
-准备已安装依赖的 Windows 环境、标准空白零件模板和可用的 ISO 孔库。先保存并关闭已有文档，保持 SolidWorks 空会话。在仓库根目录中选择尚不存在的输出目录。每次只运行一项，运行期间不要操作 CAD。
+准备已安装依赖的 Windows 环境、标准空白零件模板和可用的 ISO 孔库。SW2024 的部分孔段对象无法直接通过 makepy 转换，脚本从本机 `sldworks.tlb` 读取接口标识。必要时通过 `SOLIDWORKS_TYPELIB_DIRS` 指定类型库所在目录。先保存并关闭已有文档，保持 SolidWorks 空会话。在仓库根目录中选择尚不存在的输出目录。每次只运行一项，运行期间不要操作 CAD。测试 2026 时将版本号改为 2026。
 
 ```powershell
-python tests/manual_sw_advanced_hole.py --output-dir .\advanced-both
+python tests/manual_sw_advanced_hole.py --version 2024 --output-dir .\advanced-both
 ```
 
 检查 `advanced_check.json` 以及只读重开的 `advanced_plate.SLDPRT`。确认特征树保留原名，四个孔的定位草图完全定义，剖切后各段的直径和长度符合预期。手动关闭测试件，恢复空会话后再测单面。
 
 ```powershell
-python tests/manual_sw_advanced_hole.py --output-dir .\advanced-near --near-only
+python tests/manual_sw_advanced_hole.py --version 2024 --output-dir .\advanced-near --near-only
 ```
 
 脚本分别验证双面 12 段和单面 8 段圆柱孔壁的直径、起止位置、面积与板件净体积，并在保存后只读重开复查。该试件不覆盖所有螺纹和锥孔规格。

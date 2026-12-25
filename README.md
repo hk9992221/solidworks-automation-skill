@@ -1,6 +1,6 @@
 # SolidWorks Automation Skill
 
-> **hk9992221 的参数化建模 Fork** · [安装、异型孔示例和 SW2026 验收](references/native-parametric-modeling.md)
+> **hk9992221 的参数化建模 Fork** · [安装、异型孔示例、SW2024 实测与复验方法](references/native-parametric-modeling.md)
 >
 > 普通开孔保留原生名称，默认检查尺寸驱动和完全定义状态。支持原生 ISO 异型孔向导和[双面多段高级孔](references/advanced-hole.md)试用接口，也可按设计规格创建规则孔阵列。请从本仓库源码安装。下方上游发行包、徽章及历史真机记录均未覆盖本次修改。
 

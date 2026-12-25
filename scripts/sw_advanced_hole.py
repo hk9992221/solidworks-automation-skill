@@ -6,6 +6,7 @@ Create Advanced Hole Feature Example (VBA). Public units are mm and degrees.
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 if __package__:
     from .advanced_hole_spec import validate_advanced_hole
@@ -42,10 +43,36 @@ def _require(condition, message):
         raise RuntimeError(message)
 
 
+@lru_cache(maxsize=1)
+def _element_iids():
+    """Read interface IDs once. Never cache a document, element or apartment-bound object."""
+    if __package__:
+        from .sw_capability_probe import TYPELIB_PATTERNS, _find_typelib
+    else:
+        from sw_capability_probe import TYPELIB_PATTERNS, _find_typelib
+    path = _find_typelib(TYPELIB_PATTERNS["solidworks_core"])
+    if not path:
+        return {}
+    library = pythoncom.LoadTypeLib(str(path))
+    wanted = {item[2] for item in _ELEMENTS.values()} | {"IAdvancedHoleElementData"}
+    result = {}
+    for i in range(library.GetTypeInfoCount()):
+        name = library.GetDocumentation(i)[0]
+        if name in wanted:
+            result[name] = library.GetTypeInfo(i).GetTypeAttr()[0]
+    return result
+
+
 def _cast(obj, interface):
-    """Obtain the actual type-specific COM interface before setting its members."""
-    if getattr(obj, "_oleobj_", None) is None:  # already bound adapter
+    """SW2024 element dispatch objects may expose no type info to makepy."""
+    raw = getattr(obj, "_oleobj_", None)
+    if raw is None:  # already bound adapter
         return obj
+    if hasattr(raw, "QueryInterface"):
+        iid = _element_iids().get(interface)
+        if iid is not None:
+            typed = raw.QueryInterface(iid, pythoncom.IID_IDispatch)
+            return win32com_client.dynamic.Dispatch(typed)
     return win32com_client.CastTo(obj, interface)
 
 

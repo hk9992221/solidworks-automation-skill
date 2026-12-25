@@ -1,6 +1,8 @@
 # 保留原生特征名、驱动尺寸与 ISO 异型孔向导
 
-本页对应 [hk9992221 的 Fork](https://github.com/hk9992221/solidworks-automation-skill)。改动仅作用于新调用。已有零件的名称和欠定义草图不会被批量重写。新功能完成离线测试，原生建模效果需在 Windows SolidWorks 上复验。
+本页对应 [hk9992221 的 Fork](https://github.com/hk9992221/solidworks-automation-skill)。改动仅作用于新调用。已有零件的名称和欠定义草图不会被批量重写。
+
+中文 SolidWorks 2024 SP0.1 实测，普通通孔传入业务标签“孔组1”后仍保留“切除-拉伸1”。修改 X 驱动尺寸 30 → 35 → 30 mm，实测孔心随动，Y 保持 18 mm，直径保持 6 mm。重新打开后草图完全定义。ISO M6 间隙孔、柱形沉头孔和锥形沉头孔以及单面和双面高级孔的四孔板也通过保存及重开检查。其他版本、孔库和规格需分别复验。
 
 ## 安装与确认
 
@@ -61,18 +63,30 @@ npx github:hk9992221/solidworks-automation-skill --target codex
 
 支持 `counterbore`（内六角圆柱头沉孔）、`countersink`（内六角沉头螺钉孔）、`clearance`（螺钉间隙孔）、`tapped`（攻丝孔）。每次限同一平面实体面上的 1–100 个点。盲孔传 `end_condition="blind"` 和 `depth_mm`。仅盲攻丝孔另传 `thread_depth_mm`，且不得超过底孔深度。贯穿孔省略深度。当前没有实现 GB、DIN、ANSI 或任意异形截面。多段高级孔另用 [Advanced Hole](advanced-hole.md)。
 
-工具通过 `CreateDefinition`、`InitializeHole` 和 `CreateFeature` 调用本机向导。创建后核对实际类型、规格、深度、孔数、定位点、求解状态和名称。结果中的 `sketch_positions_mm` 是变换后的草图局部坐标，顺序可能变化。多点向导与原生阵列分别建模，前者没有独立阵列特征。
+工具通过 `CreateDefinition` 和 `InitializeHole` 预检本机孔库。攻丝孔使用 `HoleWizard5` 分别设置底孔与螺纹终止条件，其余孔型使用 `CreateFeature`。创建后核对实际类型、规格、深度、孔数、定位点、求解状态和名称。结果中的 `sketch_positions_mm` 是变换后的草图局部坐标，顺序可能变化。多点向导与原生阵列分别建模，前者没有独立阵列特征。
+
+在实测的 SW2024 SP0.1 ISO 孔库中，攻丝规格为 `M6`，底孔直径 5 mm，螺纹公称直径 6 mm。贯穿和盲孔均以四孔板保存重开复验。盲孔示例的底孔深 14 mm、螺纹深 10 mm。使用装饰螺纹及标注，未切削实体牙型。其他孔库可能使用带螺距的规格名，请核对本机列表及图样要求。工具不会自动猜测螺距。
+
+锥形沉头孔的角度在创建前统一为弧度，返回的 `CounterSinkAngle_deg` 为夹角度数。实测 M6 为 90°。重建后还会将每个实体锥面的半角换算成夹角并核对。攻丝孔逐点核对底孔圆柱面的实际直径。
+
+SW2024 选面时首点可能有微小偏差。`initial_pick_error_mm` 记录原始误差，`seed_adjusted` 表示是否已校正。只在能确认新建草图的唯一初始点且偏差不超过 1 mm 时允许校正，最终逐点验收公差仍为 0.001 mm。若重建后 `FastenerType2` 返回 -1，报告保留原始值，并核对初始化的枚举、孔型、非空本地紧固件名称、规格和实际尺寸。
 
 - `ok` 时检查 `feature_type=HoleWzd`、`fully_defined=true`、`hole_count=4`，并对照 `specification` 和 `measurements`。
 - `blocked` 时核对本机类型库、孔库、规格和选面条件。
 - `review_required` 时查看 `stage`、`error` 和当前特征树。即使未收到创建确认，也可能已有部分特征。向导不自动重试、保存或改用普通切除。
 
-## SW2026 真机验收
+## SW2024 / SW2026 真机验收
 
-在 Windows 上准备可用的 SolidWorks 2026、空白零件模板、`swconst.tlb`、ISO 孔库和已安装仓库依赖的 Python 环境。先手动保存并关闭全部文档，保持 SolidWorks 空会话。在仓库根目录运行，指定一个尚不存在的输出目录。测试期间不要操作 CAD。
+在 Windows 上准备可用的 SolidWorks、空白零件模板、`swconst.tlb`、ISO 孔库和已安装仓库依赖的 Python 环境。先手动保存并关闭全部文档，保持 SolidWorks 空会话。在仓库根目录运行，指定一个尚不存在的输出目录。测试期间不要操作 CAD。测试 2026 时将版本号改为 2026。
 
 ```powershell
-python tests/manual_sw_hole_wizard.py --output-dir .\wizard-check-01 --size M6
+python tests/manual_sw_hole_wizard.py --version 2024 --output-dir .\wizard-check-01 --size M6
+```
+
+关闭前一次只读重开的试件后，可单独复验盲攻丝孔。省略两个深度参数即可测试贯穿攻丝，需另选新目录。
+
+```powershell
+python tests/manual_sw_hole_wizard.py --version 2024 --output-dir .\tap-check-01 --hole-type tapped --size M6 --depth-mm 14 --thread-depth-mm 10
 ```
 
 脚本新建 120 × 80 × 20 mm 四孔板，检查特征定义和实体圆柱面，保存 `wizard_plate.SLDPRT` 后只读重开复验，并输出 `wizard_check.json`。只有报告为 `pass` 才表示该机器上的该组参数通过。对其他类型应逐一复验。另测普通孔时，给工具传入业务标签，确认树中仍显示本机默认名称。在零件副本中将孔位驱动尺寸从 30 改为 35 mm，核对孔心随动、孔径不变、沉孔保持同心。

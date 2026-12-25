@@ -1,5 +1,6 @@
 """Exercise the native Wizard path without a CAD process or any COM writes."""
 import importlib.util
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace as Obj
@@ -40,6 +41,8 @@ def part(monkeypatch, wizard):
     calls = []
     data.InitializeHole = lambda *a: calls.append(("initialize", a))
     feature = Obj(Name="原生孔1", GetTypeName2="HoleWzd", GetDefinition=data, GetFirstSubFeature=location)
+    feature.GetFaces = [Obj(GetSurface=Obj(IsCone=True,
+        ConeParams2=(x, .015, .01, 0, 0, -1, .00672, math.pi / 4, 1, 0, 0))) for x in (.020, .060)]
     manager = Obj(CreateDefinition=lambda n: data if n == 4321 else None,
                   CreateFeature=lambda d: calls.append(("create", d)) or feature)
     sm = Obj(ActiveSketch=None, AddToDB=False, FullyDefineSketch=lambda *a: calls.append(("solve", a)))
@@ -93,13 +96,50 @@ def test_instant3d_must_reveal_the_real_type(wizard, part, kind, expected):
     assert run(wizard, part)["status"] == expected
 
 
+def _tap(part, through, fault=None):
+    data = part.data
+    data.Type, data.FastenerType2, data.EndCondition = (33 if through else 31), 147, int(through)
+    data.FastenerType = "" if fault == "catalog" else "螺纹孔"
+
+    def create(*args):
+        part.calls.append(("tap", args))
+        # An uncreated tap has no readable diameter or writable thread depth.
+        data.Type = data.Type if fault == "variant" else (48 if through else 46)
+        data.ThreadEndCondition = 0 if fault == "end" else args[15]
+        data.TapDrillDepth, data.ThreadDepth = args[6], args[8]
+        data.ThruTapDrillDiameter = data.TapDrillDiameter = 0.005
+        data.ThreadDiameter = 0.004 if fault == "diameter" else 0.006
+        radius = .003 if fault == "wall" else .0025
+        part.feature.GetFaces = [Obj(GetSurface=Obj(IsCylinder=True,
+            CylinderParams=(x, .015, 0, 0, 0, -1, radius))) for x in (.020, .060)]
+        return part.feature
+
+    part.FeatureManager.HoleWizard5 = create
+
+
 def test_blind_tap_drill_and_thread_depth_are_distinct(wizard, part):
-    part.data.Type, part.data.FastenerType2, part.data.EndCondition = 31, 147, 0
-    part.data.TapDrillDiameter, part.data.ThreadDiameter = 0.005, 0.006
+    _tap(part, False)
     result = run(wizard, part, hole_type="tapped", end_condition="blind", depth_mm=15, thread_depth_mm=11)
     assert result["status"] == "ok", result
     assert part.calls[0] == ("initialize", (4, 8, 147, "M6", 0))
     assert part.data.TapDrillDepth == 0.015 and part.data.ThreadDepth == 0.011
+    assert part.calls[1][1][14:16] == (1, 0)
+
+
+@pytest.mark.parametrize("fault", [None, "catalog", "end", "diameter", "wall", "variant"])
+def test_native_through_tap_checks_thread_termination_and_cut_diameter(wizard, part, fault):
+    _tap(part, True, fault)
+    result = run(wizard, part, hole_type="tapped")
+    if fault == "catalog":
+        assert result["status"] == "blocked" and len(part.calls) == 1
+        return
+    assert [event for event, _ in part.calls] == ["initialize", "tap", "solve"]
+    args = part.calls[1][1]
+    assert len(args) == 27 and args[:5] == (4, 8, 147, "M6", 1)
+    assert args[6] == args[8] == -1 and args[14:16] == (1, 1)
+    assert result["status"] == ("review_required" if fault else "ok"), result
+    if not fault:
+        assert result["measurements"] == {"ThruTapDrillDiameter_mm": 5, "ThreadDiameter_mm": 6}
 
 
 @pytest.mark.parametrize("failure", ["reference", "missing_point", "displacement", "unsolved", "rebuild", "type", "size"])
@@ -126,7 +166,7 @@ def test_partial_failures_do_not_report_ok_or_retry(wizard, part, failure):
 
 
 @pytest.mark.parametrize("kind,generic,fastener,concrete", [
-    ("countersink", 1, 140, 29), ("clearance", 2, 144, 25), ("tapped", 4, 147, 52),
+    ("countersink", 1, 140, 29), ("clearance", 2, 144, 25),
 ])
 def test_catalog_through_types(wizard, part, kind, generic, fastener, concrete):
     part.data.FastenerType2, part.data.Type = fastener, concrete
@@ -137,6 +177,17 @@ def test_catalog_through_types(wizard, part, kind, generic, fastener, concrete):
     assert part.calls[0] == ("initialize", (generic, 8, fastener, "M6", 1))
     if kind == "countersink":
         assert result["measurements"]["CounterSinkAngle_deg"] == 90
+
+
+def test_sw2024_catalog_angle_must_be_converted_before_cutting(wizard, part):
+    part.data.FastenerType2, part.data.Type = 140, 29
+    part.data.CounterSinkDiameter, part.data.CounterSinkAngle = .01344, 90.0
+    assert run(wizard, part, hole_type="countersink")["measurements"]["CounterSinkAngle_deg"] == 90
+    assert part.data.CounterSinkAngle == pytest.approx(math.pi / 2)
+    part.feature.GetFaces[1].GetSurface.ConeParams2 = (.060, .015, .01, 0, 0, -1, .00672, 1.01770285, 1, 0, 0)
+    assert run(wizard, part, hole_type="countersink")["status"] == "review_required"
+    part.data.CounterSinkAngle = 360
+    assert run(wizard, part, hole_type="countersink")["status"] == "blocked"
 
 
 def test_ambiguous_com_failure_reports_unknown_creation_state(wizard, part):
@@ -209,3 +260,61 @@ def test_live_script_detects_missing_counterbore_wall(live_script, get_com_membe
     faces.pop()
     with pytest.raises(RuntimeError):
         live_script._check_walls(model, get_com_member, sizes)
+
+
+@pytest.mark.parametrize("mode", ["adjust", "rejected", "did_not_move", "ambiguous", "gross_error"])
+def test_only_the_new_wizard_seed_is_corrected_in_local_coordinates(wizard, part, mode):
+    point = part.points[0]
+    point.X += .002 if mode == "gross_error" else .000082778
+    part.sketch.GetSketchPoints2 = lambda: [point, point] if mode == "ambiguous" else [point]
+    edits = []
+
+    def set_coords(x, y, z):
+        edits.append((x, y, z))
+        if mode == "adjust":
+            point.X, point.Y, point.Z = x, y, z
+        return mode != "rejected"
+
+    point.SetCoords = set_coords
+    result = run(wizard, part)
+    if mode == "adjust":
+        assert result["status"] == "ok" and result["seed_adjusted"]
+        assert result["initial_pick_error_mm"] == pytest.approx(.082778)
+        assert edits == [(.015, -.02, 0)]
+    else:
+        assert result["status"] == "review_required" and not result["fully_defined"]
+        assert len(part.points) == 1
+        if mode in ("ambiguous", "gross_error"):
+            assert not edits
+    assert not part.SketchManager.AddToDB and part.SketchManager.ActiveSketch is None
+    assert [x[0] for x in part.calls].count("create") == 1
+
+
+@pytest.mark.parametrize("change", ["unknown_enum", "label", "empty", "enum", "geometry", "type", "catalog"])
+def test_2024_enum_fallback_requires_exact_catalog_and_dimensions(wizard, part, change):
+    part.data.FastenerType = "六角凹头 ISO 4762"
+    if change == "catalog":
+        part.data.FastenerType2 = -1
+
+    def rebuild(_):
+        part.data.FastenerType2 = 140 if change == "enum" else -1
+        if change == "label":
+            part.data.FastenerType = "其他规格"
+        elif change == "empty":
+            part.data.FastenerType = ""
+        elif change == "type":
+            part.data.Type = 15
+        elif change == "geometry":
+            part.data.CounterBoreDepth += 0.0001
+        return True
+
+    part.ForceRebuild3 = rebuild
+    result = run(wizard, part)
+    if change == "unknown_enum":
+        assert result["status"] == "ok"
+        assert result["catalog"]["FastenerType2"] == 139
+        assert result["specification"]["FastenerType2"] == -1
+    elif change == "catalog":
+        assert result["status"] == "blocked" and not result["feature_created"]
+    else:
+        assert result["status"] == "review_required" and not result["fully_defined"]

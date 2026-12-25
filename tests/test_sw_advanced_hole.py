@@ -265,3 +265,30 @@ def test_real_dispatch_branch_binds_six_argument_method_once(advanced, part):
     assert events == ["SldWorks.FeatureManager", "AdvancedHole2"]
     assert cast_names[:3] == ["ICounterboreElementData", "IStraightElementData", "ICounterboreElementData"]
     assert cast_names.count("IAdvancedHoleElementData") == 3
+
+
+def test_2024_dispatch_without_type_info_uses_local_interface_ids(advanced, part, monkeypatch):
+    ids = {"IAdvancedHoleElementData": "base", "ICounterboreElementData": "bore", "IStraightElementData": "straight"}
+    names = list(ids)
+    lib = Obj(GetTypeInfoCount=lambda: len(names), GetDocumentation=lambda i: (names[i],),
+              GetTypeInfo=lambda i: Obj(GetTypeAttr=lambda: (ids[names[i]],)))
+    loads = []
+    probe = Obj(TYPELIB_PATTERNS={"solidworks_core": ["sldworks.tlb"]}, _find_typelib=lambda _: "sldworks.tlb")
+    monkeypatch.setitem(sys.modules, "scripts.sw_capability_probe", probe)
+    advanced.pythoncom.LoadTypeLib = lambda path: loads.append(path) or lib
+    advanced.pythoncom.IID_IDispatch = "dispatch"
+    advanced.win32com_client = Obj(dynamic=Obj(Dispatch=lambda item: item),
+                                  CastTo=lambda *_: pytest.fail("unexpected makepy"))
+    queries = []
+
+    def item(n):
+        data = Obj(ElementType=n)
+        data._oleobj_ = Obj(QueryInterface=lambda iid, mode: queries.append((iid, mode)) or data)
+        return data
+
+    part.Extension.CreateAdvancedHoleElementData = item
+    r = advanced.create_advanced_hole(part, **request())
+    assert r["status"] == "ok", r
+    assert loads == ["sldworks.tlb"]
+    assert queries[:3] == [("bore", "dispatch"), ("straight", "dispatch"), ("bore", "dispatch")]
+    assert queries.count(("base", "dispatch")) == 3

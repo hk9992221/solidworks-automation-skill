@@ -1,4 +1,4 @@
-r"""SW2026 Advanced Hole live regression on a new, isolated ISO M6 test plate.
+r"""SW2024/2026 Advanced Hole live regression on a new, isolated ISO M6 test plate.
 
 python tests/manual_sw_advanced_hole.py --output-dir .\advanced-both
 python tests/manual_sw_advanced_hole.py --output-dir .\advanced-near --near-only
@@ -91,13 +91,13 @@ def _recheck(model, read, advanced, request, created):
     return dict(native=result, geometry=_geometry(model, read, not request["far_side"]))
 
 
-def run(directory, near_only, report):
+def run(directory, near_only, report, version=2026):
     from scripts import sw_advanced_hole as advanced
     from scripts.sw_connect import connect_solidworks, find_template, get_com_member as read, open_document, save_document
     from scripts.sw_part import extrude_boss, sketch, sketch_rectangle
     from scripts.sw_sketch_quality import fully_define_sketch
 
-    sw, current, metadata = connect_solidworks(version=2026, return_metadata=True)
+    sw, current, metadata = connect_solidworks(version=version, return_metadata=True)
     report["revision"] = metadata["actual_revision"]
     _require(current is None and not read(sw, "GetDocuments") and read(sw, "ActiveDoc") is None,
              "需空白会话，脚本不会关闭已有文档")
@@ -139,7 +139,8 @@ def run(directory, near_only, report):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SW2026 高级孔四孔板实机复验。仅适用于空白会话。")
+    parser = argparse.ArgumentParser(description="SW2024/2026 高级孔四孔板实机复验。仅适用于空白会话。")
+    parser.add_argument("--version", type=int, choices=(2024, 2026), default=2026)
     parser.add_argument("--output-dir", required=True, type=Path, help="必须为新目录")
     parser.add_argument("--near-only", action="store_true", help="仅测近端沉孔和贯穿直孔。默认双面。")
     args = parser.parse_args()
@@ -147,7 +148,7 @@ def main():
     directory.mkdir(parents=True, exist_ok=False)
     report = {"status": "failed", "stage": "connect"}
     try:
-        run(directory, args.near_only, report)
+        run(directory, args.near_only, report, args.version)
     except Exception as exc:
         report["error"] = str(exc)
         print(exc, file=sys.stderr)

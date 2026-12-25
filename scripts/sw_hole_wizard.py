@@ -74,12 +74,31 @@ def _positions(positions_mm):
     return points
 
 
-def _check_spec(data, kind, size, end):
+def _check_spec(data, kind, size, end, *, catalog=None):
     """Detect rejected sizes, substituted standards and wrong end conditions."""
     _, fastener, blind_types, through_types = _KINDS[kind]
     values = {key: int(read(data, key)) for key in ("Standard2", "FastenerType2", "EndCondition", "Type")}
     values["FastenerSize"] = str(read(data, "FastenerSize")).strip()
-    if (values["Standard2"] != _ISO or values["FastenerType2"] != fastener
+    # SW2024 may expose the numeric type only on InitializeHole, returning
+    # -1 after creation. Compare the actual local catalog string, never a
+    # translated constant or the feature name. Reject other numeric mismatches.
+    try:
+        values["FastenerType"] = str(read(data, "FastenerType", default="") or "").strip()
+    except Exception:
+        values["FastenerType"] = ""
+    matched = values["FastenerType2"] == fastener
+    # InitializeHole describes a plain tap. HoleWizard5 creates the requested
+    # variant with a cosmetic thread (46/47 blind, 48..51 through).
+    if kind == "tapped":
+        if not values["FastenerType"]:
+            raise RuntimeError("本机 ISO 孔库未返回攻丝类型，请核对精确规格名")
+        if catalog is not None and (values["Type"] not in (range(48, 52) if end else (46, 47))
+                                    or values["FastenerType"] != catalog["FastenerType"]):
+            raise RuntimeError("未能核对原生攻丝孔规格及装饰螺纹")
+    if catalog is not None and values["FastenerType2"] == -1:
+        matched = (catalog["FastenerType2"] == fastener and catalog["Type"] == values["Type"]
+                   and bool(values["FastenerType"]) and values["FastenerType"] == catalog["FastenerType"])
+    if (values["Standard2"] != _ISO or not matched
             or values["FastenerSize"].casefold() != size.casefold()
             or values["EndCondition"] != end
             or values["Type"] not in (through_types if end else blind_types)):
@@ -88,7 +107,7 @@ def _check_spec(data, kind, size, end):
 
 
 def _measure(data, kind, depth, thread_depth):
-    """Use the properties valid for this concrete hole type, all in SI internally."""
+    """Use the properties valid for this concrete hole type. Lengths are in metres."""
     through = depth is None
     diameter = "TapDrillDiameter" if kind == "tapped" else "HoleDiameter"
     main = ("Thru" if through else "") + diameter
@@ -109,6 +128,8 @@ def _measure(data, kind, depth, thread_depth):
     for key in fields:
         value = _positive(float(read(data, key)), key)
         if key == "CounterSinkAngle":
+            if value >= math.pi:
+                raise RuntimeError("锥形沉头孔角度超出范围")
             measured[key + "_deg"] = math.degrees(value)
         else:
             measured[key + "_mm"] = value * 1000
@@ -116,7 +137,49 @@ def _measure(data, kind, depth, thread_depth):
             expected = thread_depth if key == "ThreadDepth" else depth
             if abs(value - expected / 1000) > _TOL_M:
                 raise RuntimeError(f"{key} 深度不符，实际 {value * 1000} mm")
+    if kind == "tapped" and measured[main + "_mm"] >= measured["ThreadDiameter_mm"]:
+        raise RuntimeError("攻丝底孔直径必须小于螺纹公称直径")
     return measured
+
+
+def _create_tap(manager, size, end, depth, thread_depth):
+    # IFeatureManager.HoleWizard5, Pipe/Straight Tap Holes, values 1..12.
+    # Value1 is thread depth, 7 requests a cosmetic thread with callout,
+    # 8 controls thread termination independently of the drill end.
+    generic, fastener, _, _ = _KINDS["tapped"]
+    values = (thread_depth / 1000 if thread_depth is not None else -1, -1, -1, -1, -1, -1,
+              1, end, -1, -1, -1, -1)
+    return manager.HoleWizard5(generic, _ISO, fastener, size, end, -1, depth / 1000 if depth else -1, -1,
+                               *values, "", False, True, True, False, False, False)
+
+
+def _check_walls(feature, points, *, drill_mm=None, angle_deg=None):
+    """Check the actual tap drill cylinders or countersink cones, one per location."""
+    remaining = list(points)
+    for face in read(feature, "GetFaces") or ():
+        surface = read(face, "GetSurface")
+        if drill_mm is not None:
+            if not read(surface, "IsCylinder"):
+                continue
+            params = read(surface, "CylinderParams")
+            if not abs(2 * params[6] - drill_mm / 1000) <= _TOL_M:
+                continue
+        else:
+            if not read(surface, "IsCone"):
+                continue
+            params = read(surface, "ConeParams2")
+            if not math.isclose(2 * math.degrees(abs(params[7])), angle_deg, abs_tol=1e-5):
+                continue
+        axis = params[3:6]
+        for point in remaining:
+            delta = [x - y for x, y in zip(point, params[:3])]
+            along = sum(x * y for x, y in zip(delta, axis))
+            if math.dist(delta, [along * a for a in axis]) <= _TOL_M:
+                remaining.remove(point)
+                break
+    if remaining:
+        wall = "攻丝底孔圆柱面" if drill_mm is not None else "沉头孔锥面"
+        raise RuntimeError(f"有 {len(remaining)} 个孔位未找到预期的{wall}")
 
 
 def _select_face(model, points):
@@ -175,7 +238,34 @@ def _assert_positions(sketch, data, points):
     return [[v * 1000 for v in p] for p in actual]
 
 
-def _dimension_locations(model, location, points):
+def _coordinates(point):
+    return tuple(float(read(point, axis)) for axis in "XYZ")
+
+
+def _wizard_seed(sketch, data, points):
+    """Locate the one point just created by the wizard, before editing its sketch."""
+    seed = list(read(data, "GetSketchPoints") or ())
+    if len(seed) != 1 or int(read(data, "GetSketchPointCount")) != 1:
+        raise RuntimeError("新建异型孔必须只有一个初始定位点")
+    initial = _coordinates(seed[0])
+    target = _local_points(sketch, points[:1])[0]
+    drift = math.dist(initial, target)
+    # Some SW2024 picks are quantized to a screen pixel. Reject a grossly
+    # different pick, never loosen the final position acceptance tolerance.
+    if not drift <= 0.001 or abs(initial[2]) > _TOL_M:
+        raise RuntimeError("异型孔初始定位点与目标不符，请核查选面")
+    return initial, drift
+
+
+def _set_seed(active, initial, target):
+    seed = list(read(active, "GetSketchPoints2") or ())
+    if len(seed) != 1 or not math.dist(_coordinates(seed[0]), initial) <= _TOL_M:
+        raise RuntimeError("无法确认定位草图中的初始点")
+    if not seed[0].SetCoords(target[0], target[1], 0.0) or not math.dist(_coordinates(seed[0]), target) <= _TOL_M:
+        raise RuntimeError("无法精确设置异型孔初始定位点，请检查草图约束")
+
+
+def _dimension_locations(model, location, points, *, correct_seed=None):
     manager = model.SketchManager
     model.ClearSelection2(True)
     if not location.Select2(False, 0):
@@ -189,6 +279,8 @@ def _dimension_locations(model, location, points):
         previous = manager.AddToDB
         try:
             manager.AddToDB = True
+            if correct_seed is not None:
+                _set_seed(active, correct_seed, local[0])
             for x, y, _ in local[1:]:
                 if manager.CreatePoint(x, y, 0.0) is None:
                     raise RuntimeError("添加异型孔定位点失败")
@@ -238,24 +330,29 @@ def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
             raise RuntimeError("无法创建 swFmHoleWzd 定义")
         generic, fastener, _, _ = _KINDS[hole_type]
         data.InitializeHole(generic, _ISO, fastener, size, end)
-        if hole_type == "tapped":
-            data.ThreadEndCondition = end
-            if not end:
-                data.TapDrillDepth = depth_mm / 1000
-                data.ThreadDepth = thread_depth_mm / 1000
-        elif not end:
+        tapped = hole_type == "tapped"
+        if not tapped and not end:
             data.HoleDepth = depth_mm / 1000
-        _check_spec(data, hole_type, size, end)
-        _measure(data, hole_type, depth_mm, thread_depth_mm)
+        result["catalog"] = _check_spec(data, hole_type, size, end)
+        if hole_type == "countersink":
+            # SW2024 ISO InitializeHole can return 90 degrees here, but
+            # CreateFeature interprets the value as radians, cutting a 116.62° cone.
+            raw = _positive(float(read(data, "CounterSinkAngle")), "CounterSinkAngle")
+            if math.pi < raw < 180:
+                data.CounterSinkAngle = math.radians(raw)
+        # On SW2024 an uncreated tap definition can fault on ThruTapDrillDiameter.
+        # Only read tap dimensions from the finished native feature.
+        catalog_dimensions = {} if tapped else _measure(data, hole_type, depth_mm, thread_depth_mm)
 
         result["stage"] = "face"
         selection_used = True
         model.ClearSelection2(True)
         _select_face(model, points)
         result.update(stage="create", status="review_required", feature_created=None)
-        feature = manager.CreateFeature(data)
+        feature = (_create_tap(manager, size, end, depth_mm, thread_depth_mm) if tapped
+                   else manager.CreateFeature(data))
         if feature is None:
-            raise RuntimeError("CreateFeature 未返回异型孔，请核对特征树")
+            raise RuntimeError("原生向导未返回异型孔，请核对特征树")
         result["feature_created"] = True
         result["feature_name"] = read(feature, "Name")
         if _feature_type(feature) != "HoleWzd" or not result["feature_name"]:
@@ -265,15 +362,25 @@ def create_hole_wizard(model, *, hole_type, size, positions_mm, standard="ISO",
         result["sketch_name"] = read(location, "Name")
         if not result["sketch_name"]:
             raise RuntimeError("无法回读定位草图名称")
-        _assert_positions(read(location, "GetSpecificFeature2"), read(feature, "GetDefinition"), points[:1])
-        _dimension_locations(model, location, points)
+        seed, drift = _wizard_seed(read(location, "GetSpecificFeature2"), read(feature, "GetDefinition"), points)
+        result["initial_pick_error_mm"] = drift * 1000
+        _dimension_locations(model, location, points, correct_seed=seed if drift > _TOL_M else None)
+        result["seed_adjusted"] = drift > _TOL_M
         result["stage"] = "rebuild"
         if read(model.SketchManager, "ActiveSketch") is not None or not model.ForceRebuild3(False):
             raise RuntimeError("退出定位草图或重建失败")
         result["stage"] = "verify"
         data = read(feature, "GetDefinition")
-        result["specification"] = _check_spec(data, hole_type, size, end)
+        result["specification"] = _check_spec(data, hole_type, size, end, catalog=result["catalog"])
         result["measurements"] = _measure(data, hole_type, depth_mm, thread_depth_mm)
+        if tapped:
+            field = "ThruTapDrillDiameter_mm" if end else "TapDrillDiameter_mm"
+            _check_walls(feature, points, drill_mm=result["measurements"][field])
+        elif hole_type == "countersink":
+            _check_walls(feature, points, angle_deg=catalog_dimensions["CounterSinkAngle_deg"])
+        for key, expected in catalog_dimensions.items():
+            if not math.isclose(result["measurements"][key], expected, abs_tol=1e-6):
+                raise RuntimeError(f"异型孔 {key} 与初始化的孔库参数不一致")
         location = _location_feature(feature)
         sketch = read(location, "GetSpecificFeature2")
         result["sketch_positions_mm"] = _assert_positions(sketch, data, points)

@@ -1,4 +1,4 @@
-r"""Windows live pilot. Requires an idle, empty SOLIDWORKS 2026 session.
+r"""Windows live pilot. Requires an idle, empty SOLIDWORKS 2024 or 2026 session.
 
 From the root: python tests/manual_sw_hole_wizard.py --output-dir .\wizard-check-01 --size M6
 Do not interact with the session during this check. Only the new test part
@@ -58,6 +58,23 @@ def _check_walls(model, read, measurements):
     return walls
 
 
+def _check_cones(model, read, measurements):
+    """Compare feature angle to the actual half-angle of each conical face."""
+    body = read(model, "GetBodies2", 0, False)[0]
+    cones = []
+    for face in read(body, "GetFaces") or ():
+        surface = read(face, "GetSurface")
+        if read(surface, "IsCone"):
+            params = read(surface, "ConeParams2")
+            _require(abs(abs(params[5]) - 1) < 1e-7, "锥孔轴线偏离 Z 方向")
+            cones.append([params[0] * 1000, params[1] * 1000, math.degrees(abs(params[7])) * 2])
+    for center in CENTERS:
+        _require(any(math.dist(center, cone[:2]) <= 0.002
+                     and abs(cone[2] - measurements["CounterSinkAngle_deg"]) < 1e-5 for cone in cones),
+                 f"未找到孔位 {center} mm 的预期锥面")
+    return cones
+
+
 def _recheck(model, wizard, request, created):
     read = wizard.read
     feature = model.FeatureByName(created["feature_name"])
@@ -69,7 +86,7 @@ def _recheck(model, wizard, request, created):
     data = read(feature, "GetDefinition")
     kind = request["hole_type"]
     end = int(request["end_condition"] == "through_all")
-    spec = wizard._check_spec(data, kind, request["size"], end)
+    spec = wizard._check_spec(data, kind, request["size"], end, catalog=created["catalog"])
     measured = wizard._measure(data, kind, request["depth_mm"], request["thread_depth_mm"])
     _require(spec == created["specification"] and all(
         math.isclose(value, created["measurements"][key], abs_tol=1e-6) for key, value in measured.items()),
@@ -78,8 +95,11 @@ def _recheck(model, wizard, request, created):
     quality = wizard.inspect_sketch(sketch, model)
     _require(quality["status"] == "pass" and quality["driving_dimension_count"] > 0,
              f"定位草图未通过检查: {quality}")
-    return {"specification": spec, "measurements": measured, "sketch_positions_mm": points,
-            "sketch_quality": quality, "cylindrical_walls_mm": _check_walls(model, read, measured)}
+    result = {"specification": spec, "measurements": measured, "sketch_positions_mm": points,
+              "sketch_quality": quality, "cylindrical_walls_mm": _check_walls(model, read, measured)}
+    if kind == "countersink":
+        result["conical_walls_xy_mm_angle_deg"] = _check_cones(model, read, measured)
+    return result
 
 
 def run(args, directory, report):
@@ -89,7 +109,7 @@ def run(args, directory, report):
     from scripts.sw_sketch_quality import fully_define_sketch
 
     read = wizard.read
-    sw, current, metadata = connect_solidworks(version=2026, return_metadata=True)
+    sw, current, metadata = connect_solidworks(version=args.version, return_metadata=True)
     report["revision"] = metadata["actual_revision"]
     _require(current is None and not read(sw, "GetDocuments") and read(sw, "ActiveDoc") is None,
              "检测到已打开的文档，请使用空白会话。脚本不会关闭用户文档。")
@@ -137,7 +157,8 @@ def run(args, directory, report):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SW2026 原生异型孔四孔板实机复验。仅适用于空白会话。")
+    parser = argparse.ArgumentParser(description="SW2024/2026 原生异型孔四孔板实机复验。仅适用于空白会话。")
+    parser.add_argument("--version", type=int, choices=(2024, 2026), default=2026)
     parser.add_argument("--output-dir", required=True, type=Path, help="必须为新目录")
     parser.add_argument("--size", default="M6", help="本机 ISO 孔库的精确尺寸字符串")
     parser.add_argument("--hole-type", choices=["counterbore", "clearance", "countersink", "tapped"],
