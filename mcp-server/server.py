@@ -97,7 +97,7 @@ def _load_automation_modules() -> None:
         "mm": connect.mm,
         "new_document": connect.new_document,
         "open_document": connect.open_document,
-        "save_document": connect.save_document,
+        "_save_after_audit": connect._save_after_audit,
         "extrude_boss": part.extrude_boss,
         "extrude_cut": part.extrude_cut,
         "extrude_cut_midplane": part.extrude_cut_midplane,
@@ -963,7 +963,9 @@ class SolidWorksDimensionUpdateInput(BaseInput):
 
 
 class SolidWorksDimensionListInput(BaseInput):
-    """Input for listing editable dimensions as localized parameter names."""
+    """List dimensions or inspect sketch constraints and feature diagnostics without edits."""
+
+    audit_only: bool = Field(default=False, description="Only check the current part configuration for under-defined sketches and feature errors. No rebuild or save.")
 
     component: str = Field(
         default="",
@@ -1343,8 +1345,8 @@ class SolidWorksRotaryMotorInput(BaseInput):
     rotor_radius_min_mm: float = Field(default=0.0, ge=0.0, description="Minimum rotor cylinder radius in mm.")
     rotor_radius_max_mm: Optional[float] = Field(default=None, ge=0.0, description="Maximum rotor cylinder radius in mm.")
     rpm: float = Field(default=60.0, description="Constant motor speed in RPM.")
-    study_name: str = Field(default="MCP_旋转马达算例", min_length=1, max_length=120, description="Motion Study name.")
-    motor_name: str = Field(default="MCP_匀速旋转马达", min_length=1, max_length=120, description="Motor feature name.")
+    study_name: Optional[str] = Field(default=None, min_length=1, max_length=120, description="Motion Study name.")
+    motor_name: Optional[str] = Field(default=None, min_length=1, max_length=120, description="Motor feature name.")
     duration_seconds: float = Field(default=4.0, gt=0.0, le=120.0, description="Motion Study duration in seconds.")
     calculate: bool = Field(default=True, description="Calculate the Motion Study after creating the motor.")
     play: bool = Field(default=False, description="Play the animation after calculation.")
@@ -1431,6 +1433,11 @@ def _active_edit_model(component_ref=""):
     if component_model is None:
         raise RuntimeError(f"无法读取组件文档: {reference}")
     return sw, component_model, "component"
+
+
+def _with_part_audit(model, result, *, rebuild=True):
+    from scripts.sw_sketch_quality import attach_model_audit
+    return attach_model_audit(model, result, rebuild=rebuild)
 
 
 def _model_summary(model) -> Dict[str, Any]:
@@ -2379,11 +2386,15 @@ def solidworks_create_basic_part(params: SolidWorksCreateBasicPartInput) -> str:
         appearance_ok = None
         if params.color:
             appearance_ok = set_document_appearance(model, params.color)
+        checked = _with_part_audit(model, {"status": "ok"}, rebuild=False)
+        if checked["status"] == "review_required":
+            return {**checked, "feature_created": True, "save_skipped": True, "document": _model_summary(model)}
         save_ok = None
         if params.output_path:
-            save_ok = save_document(model, params.output_path)
+            save_ok = _save_after_audit(model, params.output_path)
         return {
             "status": "ok",
+            "model_audit": checked["model_audit"],
             "shape": params.shape.value,
             "sketch_quality": sketch_quality,
             "rebuild_ok": True,
@@ -2470,7 +2481,7 @@ def _run_feature_with_edges(params, edge_spec, create_feature):
         )
     elif payload["status"] != "ok":
         payload["status"] = "warn"
-    return payload
+    return _with_part_audit(model, payload) if feature is not None else payload
 
 
 @mcp.tool(
@@ -2628,7 +2639,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
             }
 
         rebuild_ok = bool(model.ForceRebuild3(False))
-        return {
+        return _with_part_audit(model, {
             "status": ("ok" if params.fully_define else "review_required") if rebuild_ok else "error",
             "rebuild_ok": rebuild_ok,
             "semantic_id": params.feature_name,
@@ -2643,7 +2654,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
             "dimensions": list_feature_dimensions(model, str(sketch_ref)),
             "feature_dimensions": list_feature_dimensions(model, str(get_com_member(feature, "Name"))),
             "document": _model_summary(model),
-        }
+        }, rebuild=False)
 
     return _run_locked(op, params.response_format)
 
@@ -2677,7 +2688,7 @@ def solidworks_extrude_sketch(params: SolidWorksExtrudeSketchInput) -> str:
                 "document": _model_summary(model),
             }
         feature_name = str(get_com_member(feature, "Name") or "")
-        return {
+        return _with_part_audit(model, {
             "status": "ok",
             "feature_created": True,
             "feature_name": feature_name,
@@ -2687,7 +2698,7 @@ def solidworks_extrude_sketch(params: SolidWorksExtrudeSketchInput) -> str:
             "scope": scope,
             "component": params.component or None,
             "document": _model_summary(model),
-        }
+        })
 
     return _run_locked(op, params.response_format)
 
@@ -2713,13 +2724,13 @@ def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
                     "provide axis_sketch_name or pre-select a centerline/edge."
                 ),
             }
-        return {
+        return _with_part_audit(model, {
             "status": "ok",
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
             "angle_deg": params.angle_deg,
             "document": _model_summary(model),
-        }
+        })
 
     return _run_locked(op, params.response_format)
 
@@ -2802,13 +2813,13 @@ def solidworks_shell(params: SolidWorksShellInput) -> str:
                     "radius or wall; reduce thickness_mm."
                 ),
             }
-        return {
+        return _with_part_audit(model, {
             "status": "ok",
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
             "thickness_mm": params.thickness_mm,
             "open_face": params.face_to_remove,
-        }
+        })
 
     return _run_locked(op, params.response_format)
 
@@ -2856,7 +2867,7 @@ def solidworks_pattern(params: SolidWorksPatternInput) -> str:
                     "feature has a valid direction/axis."
                 ),
             }
-        return {
+        return _with_part_audit(model, {
             "status": "ok",
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
@@ -2866,7 +2877,7 @@ def solidworks_pattern(params: SolidWorksPatternInput) -> str:
             "requested_instances": params.count * (params.second_count or 1),
             "seed_feature": params.feature_name,
             "rebuild_ok": bool(model.ForceRebuild3(False)),
-        }
+        }, rebuild=False)
 
     return _run_locked(op, params.response_format)
 
@@ -2895,13 +2906,13 @@ def solidworks_mirror_feature(params: SolidWorksMirrorInput) -> str:
                     f"{params.mirror_plane_name!r} is a valid plane."
                 ),
             }
-        return {
+        return _with_part_audit(model, {
             "status": "ok",
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
             "mirror_plane": params.mirror_plane_name,
             "source_feature": params.feature_name,
-        }
+        })
 
     return _run_locked(op, params.response_format)
 
@@ -3108,9 +3119,11 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
 
         saved = None
         resolved_output = None
+        if audit.get("status") in {"ok", "warn"}:
+            _with_part_audit(model, audit)
         if params.output_path and audit.get("status") in {"ok", "warn"}:
             resolved_output = str(Path(os.path.expandvars(params.output_path)).expanduser().resolve())
-            saved = save_document(model, resolved_output)
+            saved = _save_after_audit(model, resolved_output)
 
         audit["spec_path"] = validation.get("source_path")
         audit["part_name"] = normalized["part_name"]
@@ -3122,7 +3135,7 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
             audit["errors"].append(f"模型已构建但保存失败: {resolved_output}")
             audit["status"] = "error"
         elif params.output_path and not resolved_output:
-            audit["save_skipped"] = "Build failed. Inspect the unsaved document before retrying."
+            audit["save_skipped"] = "Inspect the unsaved document and model_audit before retrying."
         return audit
 
     return _run_locked(op, params.response_format)
@@ -3238,8 +3251,12 @@ def solidworks_save_document(params: SolidWorksSaveDocumentInput = SolidWorksSav
 
     def op():
         _sw, model = _active_model_required()
-        success = save_document(model, params.path)
+        result = _with_part_audit(model, {"status": "ok"})
+        if result["status"] == "review_required":
+            return {**result, "save_skipped": True, "document": _model_summary(model)}
+        success = _save_after_audit(model, params.path)
         return {
+            **result,
             "status": "ok" if success else "failed",
             "success": bool(success),
             "document": _model_summary(model),
@@ -3270,8 +3287,15 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             clear_sketch_selection_cache()
             return {"status": "ok", "closed": "all", "save_changes": params.save_changes}
         title = get_com_member(model, "GetTitle")
+        documents = get_com_member(sw, "GetDocuments") or []
+        if not title or sum(get_com_member(d, "GetTitle").casefold() == title.casefold() for d in documents) != 1:
+            raise RuntimeError("文档标题不唯一，拒绝关闭")
+        if get_com_member(model, "GetSaveFlag") or not get_com_member(model, "GetPathName"):
+            raise RuntimeError("文档尚未保存，请完成建模检查和保存后再关闭")
         sw.CloseDoc(title)
         clear_sketch_selection_cache(model)
+        if any(get_com_member(d, "GetTitle") == title for d in get_com_member(sw, "GetDocuments") or []):
+            raise RuntimeError("文档仍驻留，停止批量操作")
         return {"status": "ok", "closed": title}
 
     return _run_locked(op, params.response_format)
@@ -3305,7 +3329,7 @@ def solidworks_add_coincident_mate(params: SolidWorksPlaneCoincidentMateInput) -
         return {
             "status": "ok",
             "mate_created": mate is not None,
-            "mate_name": params.mate_name or (get_com_member(mate, "Name") if mate else None),
+            "mate_name": get_com_member(mate, "Name") if mate else None,
             "component_a": get_com_member(component_a, "Name2"),
             "component_b": get_com_member(component_b, "Name2"),
             "mate_features": collect_mate_feature_summary(asm),
@@ -3344,7 +3368,7 @@ def solidworks_add_distance_mate(params: SolidWorksPlaneDistanceMateInput) -> st
         return {
             "status": "ok",
             "mate_created": mate is not None,
-            "mate_name": params.mate_name or (get_com_member(mate, "Name") if mate else None),
+            "mate_name": get_com_member(mate, "Name") if mate else None,
             "distance_mm": params.distance_mm,
             "component_a": get_com_member(component_a, "Name2"),
             "component_b": get_com_member(component_b, "Name2"),
@@ -3384,7 +3408,7 @@ def solidworks_add_concentric_mate(params: SolidWorksConcentricMateInput) -> str
         return {
             "status": "ok",
             "mate_created": mate is not None,
-            "mate_name": params.mate_name or (get_com_member(mate, "Name") if mate else None),
+            "mate_name": get_com_member(mate, "Name") if mate else None,
             "lock_rotation": params.lock_rotation,
             "component_a": get_com_member(component_a, "Name2"),
             "component_b": get_com_member(component_b, "Name2"),
@@ -3559,8 +3583,17 @@ def solidworks_update_dimension(params: SolidWorksDimensionUpdateInput) -> str:
             configuration_mode=params.configuration_mode,
             configuration_names=params.configuration_names,
             rebuild=params.rebuild,
-            save=params.save,
+            save=False,
         )
+        result["save_requested"] = params.save
+        if result["success"]:
+            _with_part_audit(model, result, rebuild=params.rebuild or params.save)
+        if params.save:
+            if result.get("manual_review_required"):
+                result.pop("success", None)
+                result.update(save_skipped=True, save_success=False)
+            else:
+                result["save_success"] = result["success"] = result["success"] and bool(_save_after_audit(model))
         result["scope"] = scope
         result["component"] = params.component or None
         result["document"] = _model_summary(model)
@@ -3579,6 +3612,9 @@ def solidworks_list_dimensions(params: SolidWorksDimensionListInput) -> str:
 
     def op():
         _sw, model, scope = _active_edit_model(params.component)
+        if params.audit_only:
+            return _with_part_audit(model, {"status": "ok", "scope": scope, "document": _model_summary(model)},
+                                    rebuild=False)
         result = list_dimensions(model, limit=params.limit)
         result["scope"] = scope
         result["component"] = params.component or None
@@ -3857,6 +3893,8 @@ def solidworks_create_hole_wizard(params: SolidWorksHoleWizardInput) -> str:
         if blocked:
             return blocked
         result = create_hole_wizard(model, **params.model_dump(exclude={"response_format"}))
+        if result.get("status") == "ok":
+            _with_part_audit(model, result, rebuild=False)
         if result.get("status") != "ok":
             result.update(retryable=False, manual_review_required=True)
             # Preserve an explicit blocked/partial result through generic payload normalization.
@@ -3890,6 +3928,8 @@ def solidworks_create_advanced_hole(params: SolidWorksAdvancedHoleInput) -> str:
         from scripts.sw_advanced_hole import create_advanced_hole
 
         result = create_advanced_hole(model, **params.model_dump(exclude={"response_format"}))
+        if result.get("status") == "ok":
+            _with_part_audit(model, result, rebuild=False)
         if result.get("status") != "ok":
             result.update(retryable=False, manual_review_required=True)
             # Keep blocked/partial outcomes intact when normalizing execution flags.
@@ -3972,9 +4012,9 @@ def solidworks_create_hole_feature(params: SolidWorksHoleFeatureInput) -> str:
             )
         rebuilt = bool(get_com_member(model, "ForceRebuild3", False))
         defined = evidence.get("fully_defined") is True
-        return {"status": ("ok" if defined else "review_required") if rebuilt else "error",
+        return _with_part_audit(model, {"status": ("ok" if defined else "review_required") if rebuilt else "error",
                 "feature_evidence": evidence, "fully_defined": defined, "rebuild_ok": rebuilt,
-                "retryable": False, "document": _model_summary(model)}
+                "retryable": False, "document": _model_summary(model)}, rebuild=False)
 
     return _run_locked(op, params.response_format)
 
@@ -4052,8 +4092,8 @@ def solidworks_add_rotary_motor(params: SolidWorksRotaryMotorInput) -> str:
             calculated = calculate_and_play(study, play=params.play)
         return {
             "status": "ok",
-            "study_name": params.study_name,
-            "motor_name": params.motor_name,
+            "study_name": get_com_member(study, "Name"),
+            "motor_name": get_com_member(feature, "Name") if feature else None,
             "motor_feature_created": feature is not None,
             "calculated": calculated,
             "rpm": params.rpm,

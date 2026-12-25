@@ -948,7 +948,7 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
             from .sw_sketch_quality import inspect_model_sketches
         except ImportError:
             from sw_sketch_quality import inspect_model_sketches
-        sketch_quality = inspect_model_sketches(model)
+        sketch_quality = inspect_model_sketches(model, check_features=True)
 
     checks = {
         "rebuild_succeeded": rebuild_ok,
@@ -1044,8 +1044,8 @@ def evaluate_review_report(report):
     if layout and layout.get("status") not in {"pass", "ok"}:
         add_issue("drawing_layout_review_required", "warn", "工程图布局仍需复核。", "检查布局明细与最终 PDF。", 8)
     quality = report.get("sketch_quality")
-    if quality and quality.get("status") != "pass":
-        add_issue("sketch_quality_review_required", "warn", "建模草图的约束或驱动尺寸未通过回读。", "检查草图约束、Fix 与设计参数后重新验收。", 10)
+    if quality and quality.get("status") not in {"pass", "not_applicable"}:
+        add_issue("sketch_quality_review_required", "warn", "草图或特征检查未通过，请查看 sketch_quality 明细。", "检查草图约束、Fix 与设计参数后重新验收。", 10)
 
     if not checks.get("model_available"):
         add_issue(

@@ -6,6 +6,12 @@ metadata: { "openclaw": { "homepage": "https://github.com/hk9992221/solidworks-a
 
 # SolidWorks 自动化技能
 
+## 每次建模和修改都要执行
+
+1. 默认保留 SolidWorks 自动生成的名称，使用回读的真实名称或持久引用进行后续操作。业务标签留在脚本和报告中。
+2. 优先一次只打开、修改一个独立零件。完成一件就重建、检查、保存、关闭该零件，确认已卸载再处理下一件。不要为批量改件一直挂着总装。
+3. 创建或修改后检查整个零件当前配置的草图和特征。即使重建成功也可能欠定义。发现问题先停止自动保存、关闭和批量循环，保留现场并报告具体对象。不得跳过检查或用批量固定掩盖问题。
+
 ## 快速开始
 
 ### 环境要求
@@ -86,7 +92,7 @@ from sw_part import sketch, sketch_circle, extrude_boss
 from sw_sketch_quality import fully_define_sketch
 from sw_session import SolidWorksSession
 
-with SolidWorksSession(version=2026) as session:
+with SolidWorksSession(version=2026, max_documents=1) as session:
     model = session.new_part()
 
     with sketch(model, "Front Plane") as sketch_name:
@@ -95,10 +101,9 @@ with SolidWorksSession(version=2026) as session:
 
     if extrude_boss(model, sketch_name, mm(50)) is None:
         raise RuntimeError("拉伸失败")
-    if not session.save(model, r"C:\temp\cylinder.sldprt"):
-        raise RuntimeError("保存失败")
-    if not session.export(model, r"C:\temp\cylinder.step"):
-        raise RuntimeError("导出失败")
+    # 新零件给出全新的路径。修改本轮打开的已有零件时使用 session.finish_part(model)。
+    session.finish_part(model, r"C:\temp\cylinder.sldprt")
+    del model
 ```
 
 > 将 `SKILL_DIR` 替换为此技能的实际安装路径。
@@ -109,7 +114,7 @@ with SolidWorksSession(version=2026) as session:
 
 执行前阅读 [参数化建模约定](references/native-parametric-modeling.md)。
 
-- 保留 SolidWorks 生成的特征名和草图名。业务标签只写入返回证据中的 `semantic_id`。后续编辑、阵列和工程图使用实际回读的名称。用户明确要求重命名时才开启普通孔工具的 `rename_features`。
+- 默认沿用 SolidWorks 给草图、拉伸、切除、孔、阵列、螺纹、基准、实体、配合和运动算例分配的名称，禁止为便于检索而写入业务名或 MCP 前缀。已有名称也原样保留。确需业务标签时使用返回证据中的 `semantic_id` 或脚本映射。后续编辑、阵列和工程图使用实际回读的名称。用户明确要求重命名时才开启普通孔工具的 `rename_features`。
 - 先确定基准、边距、孔距和应随尺寸变化的几何关系。坐标仅用于初始放置，优先用驱动尺寸及重合、同心、水平、垂直、对称等关系表达设计意图。只有用户明确要求草稿时才可关闭 `fully_define`。未通过检查时保留现场并报告，不得关闭检查后重试。
 - 用户要求高级孔、Advanced Hole 或两端多段阶梯孔时，读取 [高级孔](references/advanced-hole.md)，调用 `solidworks_create_advanced_hole`。先确认近端外法向、板厚、两端由外向内的各段规格和终止条件。回读 `AdvHoleWzd`、孔段和定位草图。失败时停止并检查现场，禁止自动重试、保存或改用普通孔工具。
 - 用户要求异型孔、异形孔向导、Hole Wizard 或原生标准孔时，优先调用 `solidworks_create_hole_wizard`。核对本机标准、紧固件和规格。禁止将普通切除或真实 Thread 当作原生异型孔交付。向导失败可能留下特征，先检查现有模型，禁止自动重试或保存。
@@ -205,15 +210,21 @@ from sw_connect import connect_solidworks, mm, deg, new_document
 15. 遇到钣金、焊件、复杂曲面、模具、Routing、Simulation/FEA、复杂 Motion 或配置族任务，先运行 `sw_capability_probe.py` 并读取 `references/complex-mechanical-routing.md`；Routing 使用 `routing-preflight/check-routing`，FEA 使用 `fea-preflight/prepare-fea/run-fea/run-fea-convergence`，复杂曲面使用 `review-advanced-geometry/create-ocp-loft/create-ocp-surface`。FEA 和高级曲面求解通过仍为 `review_required`。
 16. 需要企业/项目机械知识时读取 `references/enterprise-agent-rag.md`；默认只用本地知识，云 RAG 必须显式启用、声明 `external_network` 并完成人工审批。
 17. 当一个需求同时跨越零件、孔槽/圆角、装配 Mate、Motion、工程图/BOM 和多格式交付中的两个以上工程域时，调用 `apps/desktop/cad_workbench/engineering_orchestrator.py` 生成阶段 DAG。必须按依赖串行执行关键 CAD 写操作，每阶段独立保存产物和验收证据；局部修改只重规划受影响阶段及其后继，禁止把整项工程塞进一条超长 Prompt 后一次性宣称完成。
-18. 工程包含装配体或多零件时，默认按项目式修改：保持一个装配体打开，用 `solidworks_list_dimensions(component=...)` 找到组件尺寸，再用 `solidworks_update_dimension(component=..., save=true)` 就地修改并只保存零件文件；不要关闭装配体、逐个重开零件重建。新建预期会返修的零件时，给 `solidworks_sketch_and_extrude` 传 `fully_define=true` 并保存返回的尺寸名。只有拓扑或外部参考确实损坏时，才用 `solidworks_delete_feature` 删除出错特征，再用 `solidworks_extrude_sketch` 复用保留的草图重建；整件重建是最后手段。
+18. 多零件工程按以下规则逐件完成。优先就地改驱动尺寸，保留草图、特征依赖、装配配合和外部参考。仅当拓扑或引用确实损坏时才局部重建。
 
-### 项目式修改优先（SW2026 实测）
+### 逐件修改和释放内存
 
-- 120×80 板（4 孔 + 槽）改厚度：就地改尺寸 0.44s；删一个孔并从保留草图重切 1.6s；整件重建 23.4s，且多 1 个文档、多约 555MB 私有内存。
-- 2 组件、3 配合的小装配体改组件厚度：上下文修改保持 3 个文档不变、内存 +22MB、3/3 配合保留；关闭装配体再单开零件路线约 7s，组件文档仍驻留。
-- 装配体组件不计入 `SW_MAX_DOCUMENTS` 预算；预算只约束顶层项目文档。资源紧张时先调用 `solidworks_health_check(start_solidworks=true)` 查看 `documents` 与 `process_memory_mb`，再关闭不再使用的顶层项目。
-- 修改普通孔径或位置前回读所属草图及对应驱动尺寸，优先修改参数并重建。原生向导孔应编辑向导规格。旧模型缺少驱动参数时先检查父子依赖和可用约束，禁止直接删除已有孔。
+- 开始时记录 SolidWorks 进程、已打开的文档和未保存状态。独立批处理使用 `SolidWorksSession(max_documents=1)`。按依赖顺序逐件打开，完成当前零件的全部修改。只为装配配合、上下文引用或联动验证加载必要的装配体和组件。
+- 用 `solidworks_list_dimensions` 定位尺寸，用 `solidworks_update_dimension` 修改。普通孔优先改位置和孔径的驱动尺寸，原生孔编辑向导规格。创建新草图默认 `fully_define=true`，保存实际尺寸名。只有确实依赖装配上下文时才用 `component`，结束后检查外部引用和配合。
+- 确认主动编辑已结束并验收设计尺寸、实体和孔位。若需 STEP 或预览，在同一件内完成导出与复核。对本轮拥有的零件用 `session.finish_part` 重建检查、保存、核对真实路径和未保存标记、关闭并验证卸载，再释放引用。对已打开的用户文档只做授权的修改与保存，保留窗口。禁止为了释放内存而全关文档、退出用户的 SolidWorks 或结束进程。
+- MCP 分步执行时，先核对活动文档、进程和文件身份，使用 `solidworks_save_document`。只有保存成功、文档已干净、确属本轮且获准单独关闭时才用 `solidworks_close_documents(close_all=false)`。确认已卸载再继续。无权限、重建或保存失败、还有引用驻留、身份改变、出现弹窗时，保留文档并停止批处理。
 
+### 每次建模后的整件检查
+
+- 除当前特征的几何验证外，逐件执行整件检查。Python 的 `session.save`、`session.finish_part`、`sw_connect.save_document` 以及 MCP 零件保存入口在写入前自动检查。自行编写脚本直接调用 SolidWorks COM 保存接口时，先用 `sw_sketch_quality.require_model_quality(model)`。检查失败会抛出带 `report` 的 `ModelQualityError`。
+- MCP 建模结果查看 `model_audit`。随时可用 `solidworks_list_dimensions(audit_only=true)` 只读复查，或在 Python 调用 `audit_model(model)`。只读结果来自当前求解状态，不触发重建。编辑后验收必须先重建。涉及多个配置时逐一激活、重建和检查，不能由当前配置推断其余配置。
+- 枚举特征和子特征，去重检查已吸收和独立的 2D、3D 草图。检查 `GetConstrainedStatus`，仅 3 为完全定义。列出欠定义、过定义、无解、无效解、关闭自动求解、状态未知的草图及所属特征。另查驱动尺寸、固定关系、未被消费的草图与 `GetErrorCode2` 特征错误。警告单列复核，压缩项单列，未发现草图时报告不适用。
+- 异型孔和高级孔的定位草图照常查尺寸和固定关系。原生向导截面及实体螺纹的内部轮廓允许软件自带的固定关系，但仍检查求解状态。发现 `review_required` 时按设计基准补驱动尺寸和几何关系，重新检查后再保存，禁止盲目重复建孔或自动修改不相关的旧草图。
 
 ### 机械图纸默认底线
 

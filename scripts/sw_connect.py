@@ -766,16 +766,22 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
 
 
 def save_document(model, file_path=None):
-    """
-    保存文档。
+    """Rebuild and audit part models before saving. An audit failure leaves the document open.
 
-    参数:
-        model: IModelDoc2 对象
-        file_path: 另存为路径，None 则保存到当前位置
-
-    返回:
-        bool 成功/失败
+    Returns the original save boolean. ModelQualityError carries the report when
+    the model must be repaired before any write can take place.
     """
+    if get_com_member(model, "GetType") == 1:
+        if __package__:
+            from .sw_sketch_quality import require_model_quality
+        else:
+            from sw_sketch_quality import require_model_quality
+        require_model_quality(model)
+    return _save_after_audit(model, file_path)
+
+
+def _save_after_audit(model, file_path=None):
+    """Internal COM write used immediately after the caller's audit and identity checks."""
     errors = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
     warnings = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
 

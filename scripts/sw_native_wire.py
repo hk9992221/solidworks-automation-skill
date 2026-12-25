@@ -40,7 +40,7 @@ class BuildSpec(Strict):
     @model_validator(mode='after')
     def check(self):
         names=[x.name for x in self.sweeps+self.boxes]
-        if not names or len(set(names))!=len(names): raise ValueError('Unique feature names required')
+        if not names or len(set(names))!=len(names): raise ValueError('Unique semantic IDs required')
         return self
 
 class Target(Strict):
@@ -62,7 +62,8 @@ class ReplaceInput(Target):
 
 class DeleteInput(Target):
     body_names: list[str] = Field(min_length=1,max_length=256)
-    feature_name: str = Field(default='ReviewedBodyExclusion',pattern=r'^[A-Za-z][A-Za-z0-9_]*$')
+    feature_name: str | None = Field(default=None, pattern=r'^[A-Za-z][A-Za-z0-9_]*$',
+                                     description='Only set when the user explicitly requests a custom feature name.')
 
 
 def invoke_native(sw, target, action, **values):
@@ -82,7 +83,11 @@ def invoke_native(sw, target, action, **values):
     if len(request.encode('utf-8'))>MAX_NATIVE_REQUEST_BYTES: raise ValueError('Native request exceeds 1 MiB')
     proc=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(Path(__file__).with_suffix('.ps1')),'-InteropRoot',str(interop)],input=request,capture_output=True,encoding='utf-8',errors='replace',timeout=240,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if proc.returncode: raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
-    return json.loads(proc.stdout.lstrip('\ufeff'))
+    result = json.loads(proc.stdout.lstrip('\ufeff'))
+    if action in {'build', 'exclude'} and not values.get('dry_run') and result.get('status') == 'ok':
+        from scripts.sw_sketch_quality import attach_model_audit
+        return attach_model_audit(model, result)
+    return result
 
 
 def _unverified_host_payload(sw):
@@ -132,7 +137,7 @@ def register_tools(mcp, connect, run_locked, response_enum):
 
     @mcp.tool(name='solidworks_build_round_sweeps',annotations={'readOnlyHint':False,'destructiveHint':False})
     def build(params:BuildInput)->str:
-        """创建原生方程路径圆截面扫描及矩形拉伸；严格规格，无任意表达式，不保存。"""
+        """创建原生圆截面扫描和矩形拉伸。规格 name 仅作业务 ID，返回原生特征名、草图名和实体名，不保存。"""
         path=Path(params.spec_path)
         if not path.is_absolute(): raise ValueError('Absolute spec path required')
         spec=BuildSpec.model_validate_json(path.read_text(encoding='utf-8-sig'))
@@ -155,6 +160,6 @@ def register_tools(mcp, connect, run_locked, response_enum):
 
     @mcp.tool(name='solidworks_exclude_reviewed_bodies',annotations={'readOnlyHint':False,'destructiveHint':False})
     def exclude(params:DeleteInput)->str:
-        """通过原生删除实体特征排除明确指定的实体，保留可编辑历史，不保存。"""
+        """按回读的原生实体名排除指定实体，保留可编辑历史及默认特征名，不保存。"""
         if len(set(params.body_names))!=len(params.body_names): raise ValueError('Duplicate body name')
         return run(params,'exclude',body_names=params.body_names,feature_name=params.feature_name)

@@ -9,13 +9,13 @@ from pathlib import Path
 import os
 
 try:
-    from .sw_connect import close_owned_solidworks, connect_solidworks, count_top_level_documents, get_com_member, new_document, open_document, save_document
+    from .sw_connect import close_owned_solidworks, connect_solidworks, count_top_level_documents, get_com_member, new_document, open_document, _save_after_audit
     from .sw_export import export_to_dxf, export_to_iges, export_to_pdf, export_to_stl, export_to_step
-    from .sw_live_preview import close_preview_document, preview_checkpoint, preview_document
+    from .sw_live_preview import _same_document, close_preview_document, preview_checkpoint, preview_document
 except ImportError:
-    from sw_connect import close_owned_solidworks, connect_solidworks, count_top_level_documents, get_com_member, new_document, open_document, save_document
+    from sw_connect import close_owned_solidworks, connect_solidworks, count_top_level_documents, get_com_member, new_document, open_document, _save_after_audit
     from sw_export import export_to_dxf, export_to_iges, export_to_pdf, export_to_stl, export_to_step
-    from sw_live_preview import close_preview_document, preview_checkpoint, preview_document
+    from sw_live_preview import _same_document, close_preview_document, preview_checkpoint, preview_document
 
 
 EXPORTERS = {
@@ -65,8 +65,10 @@ class SolidWorksSession:
         """@brief 进入受控会话，自动清理仅针对本轮登记的文档。"""
         return self
 
-    def __exit__(self, *_):
-        """@brief 结束时清理自有文档；共享实例与用户文档保持打开。"""
+    def __exit__(self, exc_type, exc, tb):
+        """Preserve the working document when a build, check or save failed."""
+        if exc_type is not None:
+            return
         self.close_owned_documents()
         self.quit_owned_instance()
 
@@ -77,19 +79,89 @@ class SolidWorksSession:
     def _remember(self, model, existing=()):
         """@brief 仅登记本轮真正创建或新打开的文档对象。"""
         if model is not None and not any(item is model for item in self._owned_documents):
+            if any(doc is model or _same_document(doc, model) for doc in existing):
+                return model
             self._owned_documents.append(model)
             preview_document(self.sw, model, self.connection_info.get("process_id"), existing)
         return model
+
+    def _same_process(self):
+        pid = self.connection_info.get("process_id")
+        return bool(pid) and get_com_member(self.sw, "GetProcessID") == pid
+
+    def _safe_close_title(self, model):
+        """CloseDoc only takes a title. Check the actual open object, not just a cached name."""
+        title = get_com_member(model, "GetTitle")
+        if not title or not title.strip() or not self._same_process():
+            return None
+        matches = [d for d in self._documents() if get_com_member(d, "GetTitle").casefold() == title.casefold()]
+        if len(matches) != 1 or not (matches[0] is model or _same_document(matches[0], model)):
+            return None
+        if not get_com_member(model, "GetPathName") or get_com_member(model, "GetSaveFlag"):
+            return None
+        return title
 
     def close_owned_documents(self):
         """@brief 清理本轮文档；失效代理不按旧标题猜测关闭别的文档。"""
         for model in list(reversed(self._owned_documents)):
             try:
-                self.close(model=model)
+                title = self._safe_close_title(model)
+                if title:
+                    self.close(model=model, title=title)
             except Exception:
                 # 依赖文档可能已被 SolidWorks 卸载；禁止重用陈旧标题。
                 pass
-        self._owned_documents.clear()
+
+    def finish_part(self, model, file_path=None):
+        """Rebuild, persist and unload one owned part. Call only after design checks passed.
+
+        Supply a new .SLDPRT path for a new part. When editing a part opened by
+        this session, omit file_path to save in place. Never close a pre-opened
+        document, an ambiguous target or a part with pending changes.
+        """
+        if not any(item is model for item in self._owned_documents):
+            raise RuntimeError("只能结束本轮新建或打开的零件")
+
+        def check_active():
+            active = get_com_member(self.sw, "ActiveDoc")
+            if (not self._same_process()
+                    or active is None or not (active is model or _same_document(active, model))
+                    or get_com_member(model, "GetType") != 1):
+                raise RuntimeError("活动零件或进程已改变，停止操作")
+
+        check_active()
+        current = get_com_member(model, "GetPathName")
+        if not current and not file_path:
+            raise ValueError("新零件需要指定保存路径")
+        requested = Path(os.path.expandvars(str(file_path))).expanduser() if file_path else Path(current)
+        target = requested.resolve()
+        save_as = not current or Path(current).resolve() != target
+        if target.suffix.lower() != ".sldprt" or (save_as and os.path.lexists(requested)):
+            raise ValueError("目标须为本零件或新的 SLDPRT 路径")
+        if get_com_member(model, "IsOpenedReadOnly"):
+            raise RuntimeError("零件只读，未关闭")
+
+        def before_write():
+            check_active()
+            if get_com_member(model, "GetPathName") != current or get_com_member(model, "IsOpenedReadOnly"):
+                raise RuntimeError("重建期间零件路径或读写状态改变，未保存")
+            if save_as and (os.path.lexists(requested) or requested.resolve() != target
+                            or os.path.expandvars(str(target)) != str(target)):
+                raise RuntimeError("保存路径已存在或改变，未覆盖")
+
+        if not self._save_checked(model, str(target) if save_as else None, before_write):
+            raise RuntimeError("零件保存失败，未关闭")
+        check_active()
+        title = self._safe_close_title(model)
+        if (not title or Path(get_com_member(model, "GetPathName")).resolve() != target
+                or not target.is_file() or not target.stat().st_size):
+            raise RuntimeError("未能确认零件已完整保存或标题有歧义，未关闭")
+        self.close(model=model, title=title)
+        for doc in self._documents():
+            path = get_com_member(doc, "GetPathName")
+            if (path and Path(path).resolve() == target) or get_com_member(doc, "GetTitle") == title:
+                raise RuntimeError("零件仍驻留，可能被装配体引用，停止打开下一件")
+        return str(target)
 
     @property
     def active_doc(self):
@@ -158,7 +230,19 @@ class SolidWorksSession:
         model = model if model is not None else self.model
         if model is None:
             raise RuntimeError("当前没有可保存的活动文档")
-        saved = save_document(model, file_path=file_path)
+        return self._save_checked(model, file_path)
+
+    def _save_checked(self, model, file_path, before_write=None):
+        """Run one part audit, then revalidate any finish_part constraints before writing."""
+        if get_com_member(model, "GetType") == 1:
+            if __package__:
+                from .sw_sketch_quality import require_model_quality
+            else:
+                from sw_sketch_quality import require_model_quality
+            require_model_quality(model)
+        if before_write is not None:
+            before_write()
+        saved = _save_after_audit(model, file_path=file_path)
         preview_checkpoint(model)
         return saved
 
@@ -225,7 +309,7 @@ class SolidWorksSession:
 
     def quit_owned_instance(self):
         """退出本会话启动的实例；附着到用户实例时不执行任何关闭操作。"""
-        if self._documents():
+        if self._documents() or not self._same_process():
             return False
         return close_owned_solidworks(
             self.sw,

@@ -61,6 +61,7 @@ def test_rejects_invalid_elements(change):
 
 @pytest.fixture
 def cad(monkeypatch):
+    monkeypatch.setattr("scripts.sw_sketch_quality.audit_model", lambda model, **kwargs: {"status": "pass"})
     sw, model = object(), object()
     check, create = Mock(return_value=None), Mock()
     monkeypatch.setattr(server, "_run_locked", lambda op, fmt: normalize_tool_payload(op()))

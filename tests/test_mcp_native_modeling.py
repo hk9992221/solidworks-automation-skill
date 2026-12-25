@@ -15,6 +15,7 @@ from scripts.core.execution import normalize_tool_payload
 
 @pytest.fixture
 def cad(monkeypatch):
+    monkeypatch.setattr("scripts.sw_sketch_quality.audit_model", lambda model, **kwargs: {"status": "pass"})
     model = Obj(ForceRebuild3=lambda _: True, ClearSelection2=lambda _: None)
     calls = []
 
@@ -164,9 +165,48 @@ def test_failed_spec_is_not_saved(cad, monkeypatch, tmp_path):
         "load_design_spec": lambda _: {"status": "ok", "normalized": {"part_name": "plate"}},
         "connect_solidworks": lambda **kw: (None, None), "new_document": lambda *_: cad[0],
         "build_from_spec": lambda *a, **kw: {"status": "error", "errors": ["bad profile"]},
-        "save_document": lambda *_: pytest.fail("unexpected save"),
+        "_save_after_audit": lambda *_: pytest.fail("unexpected save"),
     }.items():
         monkeypatch.setattr(server, key, value, raising=False)
     p = server.DesignSpecBuildInput(spec_path=str(tmp_path/"input.json"), output_path=str(tmp_path/"out.sldprt"))
     r = server.design_spec_build(p)
     assert r["save_skipped"] and r["errors"] == ["bad profile"] and r["saved"] is None
+
+
+def test_motor_defaults_leave_native_feature_and_study_names():
+    params = server.SolidWorksRotaryMotorInput(shaft_component_keyword="A", rotor_component_keyword="B")
+    assert params.study_name is None and params.motor_name is None
+
+
+def test_global_quality_prevents_save_even_when_current_feature_succeeds(cad, monkeypatch):
+    checks = []
+
+    def inspect(model, *, rebuild):
+        checks.append(rebuild)
+        assert model is cad[0]
+        return {"status": "review_required", "under_defined": ["草图1"]}
+
+    monkeypatch.setattr("scripts.sw_sketch_quality.audit_model", inspect)
+    monkeypatch.setattr(server, "_active_model_required", lambda: (None, cad[0]))
+    monkeypatch.setattr(server, "_active_edit_model", lambda _: (None, cad[0], "active"))
+    monkeypatch.setattr(server, "_save_after_audit", lambda *_: pytest.fail("unexpected save"), raising=False)
+    op = server.solidworks_sketch_and_extrude(server.SolidWorksSketchOnPlaneInput(cut=True, depth_mm=0, radius_mm=3))
+    assert op["status"] == "review_required" and op["feature_created"] and not op["retryable"]
+    assert op["model_audit"]["under_defined"] == ["草图1"]
+    result = server.solidworks_save_document()
+    assert result["save_skipped"] and result["status"] == "review_required"
+    read = server.solidworks_list_dimensions(server.SolidWorksDimensionListInput(audit_only=True))
+    assert read["model_audit"] == result["model_audit"] and checks == [False, True, False]
+
+
+def test_dimension_save_needs_whole_part_pass(cad, monkeypatch):
+    calls = []
+    monkeypatch.setattr(server, "_active_edit_model", lambda _: (None, cad[0], "active"))
+    monkeypatch.setattr(server, "update_dimension_mm", lambda *a, **kw: calls.append(kw["save"]) or {"success": True}, raising=False)
+    monkeypatch.setattr(server, "_save_after_audit", lambda *_: calls.append("write") or True, raising=False)
+    args = server.SolidWorksDimensionUpdateInput(dimension_name="D1@草图1", value_mm=10, save=True)
+    result = server.solidworks_update_dimension(args)
+    assert result["success"] and result["save_success"] and calls == [False, "write"]
+    monkeypatch.setattr("scripts.sw_sketch_quality.audit_model", lambda *a, **kw: {"status": "review_required"})
+    result = server.solidworks_update_dimension(args)
+    assert result["status"] == "review_required" and result["save_skipped"] and calls == [False, "write", False]

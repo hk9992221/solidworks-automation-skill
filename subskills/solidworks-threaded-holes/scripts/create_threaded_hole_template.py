@@ -786,6 +786,8 @@ def create_threaded_hole_block(params: ThreadedHoleParams, output_dir: Path, bas
     print(f"审查报告: {report_path}")
     print(f"审查状态: {report['evaluation']['status']} / {report['evaluation']['score']}")
     print(f"螺纹状态: {thread_status}")
+    if report["evaluation"]["status"] == "pass":
+        session.finish_part(model, str(part_path))
     return {
         "part_path": str(part_path),
         "step_path": str(step_path),

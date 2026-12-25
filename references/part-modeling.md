@@ -194,9 +194,11 @@ if feature is None:
 
 ```python
 plane = model.FeatureManager.InsertRefPlane(8, mm(radius_mm), 0, 0, 0, 0)
-plane.Name = "Plane_Keyway_Tangent"
+if plane is None or not plane.Name:
+    raise RuntimeError("未能获取偏置参考面的原生名称")
 
-model.Extension.SelectByID2(plane.Name, "PLANE", 0, 0, 0, False, 0, create_empty_dispatch_variant(), 0)
+if not model.Extension.SelectByID2(plane.Name, "PLANE", 0, 0, 0, False, 0, create_empty_dispatch_variant(), 0):
+    raise RuntimeError("偏置参考面选择失败")
 model.SketchManager.InsertSketch(True)
 sketch_name = model.SketchManager.ActiveSketch.Name
 sketch_slot(model, mm(x1), 0, mm(x2), 0, mm(slot_width_mm / 2))

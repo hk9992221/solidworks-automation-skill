@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -102,6 +103,10 @@ def test_native_results_preserve_success_and_save_facts(operation, monkeypatch, 
 
     def invoke(sw, path, action, **values):
         calls.append(action)
+        if action == "exclude":
+            assert values["feature_name"] is None
+        if action == "build":
+            assert values["spec"]["boxes"][0]["name"] == "Block"
         return backend_result.copy()
 
     monkeypatch.setattr(server, "_load_automation_modules", lambda: None)
@@ -113,6 +118,22 @@ def test_native_results_preserve_success_and_save_facts(operation, monkeypatch, 
     result = json.loads(server.mcp._tool_manager._tools[tool_name].fn(params))
     assert result == backend_result
     assert calls == [{"dry_run": "build"}.get(operation, operation)]
+
+
+def test_native_names_are_read_back_and_only_explicit_exclusion_can_rename():
+    """The PIA bridge must not write spec IDs to features, sketches or bodies."""
+    source = Path(native.__file__).with_suffix(".cs").read_text(encoding="utf-8")
+    assert re.findall(r"[^\n]*\.Name\s*=(?!=)[^\n]*", source) == ["   if(rename)f.Name=r.feature_name;"]
+    assert "bool rename=!string.IsNullOrWhiteSpace(r.feature_name)" in source
+    assert "path_name=NativeName(path.Name)" in source
+    assert "profile_name=NativeName(profile.Name)" in source
+    assert source.count("feature_name=NativeName(f.Name)") == 2
+    assert source.count("body_name=NativeName(body.Name)") == 2
+    assert 'result["feature_name"]=actualName' in source
+    assert source.index("var excluded=selected.Select") < source.index("InsertDeleteBody2")
+    explicit = native.DeleteInput(expected_document_path="file.SLDPRT", body_names=["扫描1"],
+                                  feature_name="RequestedDelete")
+    assert explicit.feature_name == "RequestedDelete"
 
 
 def test_real_save_failure_is_still_an_error(monkeypatch):

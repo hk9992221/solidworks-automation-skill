@@ -111,34 +111,159 @@ def fully_define_sketch(model):
         model.ClearSelection2(True)
 
 
-def inspect_model_sketches(model):
-    """@brief 复用已有特征遍历，检查保存模型的全部建模草图。"""
+# swConstrainedStatus_e. Only 3 proves that the sketch is fully constrained.
+_SOLVER = {1: "unknown", 2: "under_defined", 3: "fully_defined", 4: "over_defined",
+           5: "no_solution", 6: "invalid_solution", 7: "autosolve_off"}
+_SKETCHES = {"ProfileFeature", "3DProfileFeature"}
+_WIZARDS = {"HoleWzd", "AdvHoleWzd"}
+
+
+def _inventory(model):
+    """Collect the active configuration once. Consumed sketches can also be top-level."""
     try:
         from .sw_assembly import iter_feature_tree
     except ImportError:
         from sw_assembly import iter_feature_tree
-    records = []
-    seen = set()
-    for feature, _depth in iter_feature_tree(model):
-        if str(get_com_member(feature, "GetTypeName2")) not in {"ProfileFeature", "3DProfileFeature"}:
-            continue
-        name = str(get_com_member(feature, "Name"))
-        if name in seen:
-            continue
-        seen.add(name)
-        record = inspect_sketch(get_com_member(feature, "GetSpecificFeature2"), model)
-        record["name"] = name
+    entries, roles, positions, errors = {}, {}, set(), []
+    stack = []
+    try:
+        for feature, depth in iter_feature_tree(model):
+            kind = str(get_com_member(feature, "GetTypeName2") or "")
+            name = str(get_com_member(feature, "Name") or "")
+            key = (kind, name)
+            if not kind or not name:
+                errors.append(f"无法识别特征 {key}")
+            del stack[depth:]
+            if stack and kind in _SKETCHES:
+                parent = stack[-1]
+                if parent[0] in _WIZARDS:
+                    # SW places the positions sketch first, independently of localized names.
+                    roles[key] = "wizard_profile" if parent in positions else "hole_positions"
+                    positions.add(parent)
+                elif parent[0] == "SweepThread":
+                    roles[key] = "thread_profile"
+            stack.append(key)
+            entries.setdefault(key, feature)
+        if not entries:
+            errors.append("未读到特征树")
+    except Exception as exc:
+        errors.append(f"特征树读取中断: {exc}")
+    return entries, roles, errors
+
+
+def _sketch_record(model, feature, name, role):
+    try:
+        sketch = get_com_member(feature, "GetSpecificFeature2")
+        record = inspect_sketch(sketch, model)
+    except Exception as exc:
+        record = {"constrained_status": None, "errors": [str(exc)]}
+    record.update(name=name, role=role, consumed_by=[], dangling=None)
+    try:
+        owner = get_com_member(feature, "GetOwnerFeature")
+        consumers = [owner] if owner is not None else list(get_com_member(feature, "GetChildren") or [])
+        record["consumed_by"] = [str(get_com_member(item, "Name")) for item in consumers
+            if str(get_com_member(item, "GetTypeName2")) not in _SKETCHES | {"RefAxis", "RefPlane", "RefPoint"}]
+        record["dangling"] = not bool(record["consumed_by"])
+    except Exception as exc:
+        record["errors"].append(str(exc))
+    state = record["solver_status"] = _SOLVER.get(record["constrained_status"], "unknown")
+    reasons = [] if state == "fully_defined" else [state]
+    if record["dangling"]:
+        reasons.append("unconsumed")
+    if record["errors"] or record["dangling"] is None:
+        reasons.append("incomplete_evidence")
+    # Native generated sections use internal Fix relations. Their solver status
+    # still matters. Hole positions and other editable sketches get both checks.
+    if role not in {"wizard_profile", "thread_profile"}:
+        if record.get("fix_count"):
+            reasons.append("fixed_geometry")
+        if record.get("driving_dimension_count") == 0:
+            reasons.append("no_driving_dimension")
+    record.update(reasons=reasons, status="review_required" if reasons else "pass")
+    return record
+
+
+def inspect_model_sketches(model, *, check_features=False):
+    """Read 2D/3D sketches and optional feature diagnostics without changing the model."""
+    if check_features:
         try:
-            owner = get_com_member(feature, "GetOwnerFeature")
-            children = list(get_com_member(feature, "GetChildren") or [])
-            consumers = [owner] if owner is not None else children
-            record["consumed_by"] = [str(get_com_member(item, "Name")) for item in consumers
-                if str(get_com_member(item, "GetTypeName2")) not in {"ProfileFeature", "3DProfileFeature", "RefAxis", "RefPlane", "RefPoint"}]
-            record["dangling"] = not bool(record["consumed_by"])
-        except Exception as error:
-            record["dangling"] = None
-            record["errors"].append(str(error))
-        if record["dangling"] is not False:
-            record["status"] = "review_required"
-        records.append(record)
-    return {"status": "pass" if records and all(item["status"] == "pass" for item in records) else "review_required", "sketches": records}
+            from .sw_review import _feature_health
+        except ImportError:
+            from sw_review import _feature_health
+    entries, roles, errors = _inventory(model)
+    records, feature_issues, warnings, suppressed = [], [], [], []
+    for key, feature in entries.items():
+        kind, name = key
+        try:
+            if get_com_member(feature, "IsSuppressed", default=False):
+                suppressed.append(name)
+                continue
+            if check_features:
+                health = _feature_health(feature)
+                if health["health_status"] != "healthy":
+                    target = warnings if health["health_status"] == "warning" else feature_issues
+                    target.append({"name": name, "type": kind, **health})
+            if kind in _SKETCHES:
+                records.append(_sketch_record(model, feature, name, roles.get(key, "editable")))
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    failed = errors or feature_issues or any(r["reasons"] for r in records)
+    return {"status": "review_required" if failed else "pass" if records else "not_applicable",
+            "sketches": records, "feature_count": len(entries), "suppressed": suppressed,
+            "feature_issues": feature_issues, "warnings": warnings, "errors": errors}
+
+
+def audit_model(model, *, rebuild=False):
+    """Check the current part configuration. By default make no edits or rebuilds."""
+    if int(get_com_member(model, "GetType")) != 1:
+        return {"status": "not_applicable", "scope": "non_part"}
+    rebuilt, errors = None, []
+    if rebuild:
+        try:
+            rebuilt = bool(get_com_member(model, "ForceRebuild3", False))
+        except Exception as exc:
+            rebuilt = False
+            errors.append(str(exc))
+        if not rebuilt:
+            errors.append("ForceRebuild3 失败")
+    quality = inspect_model_sketches(model, check_features=True)
+    records = quality.pop("sketches")
+    quality["errors"].extend(errors)
+    if errors:
+        quality["status"] = "review_required"
+    fields = ("name", "consumed_by", "role", "constrained_status", "solver_status",
+              "driving_dimension_count", "fix_count", "reasons", "errors")
+    quality.update(scope="active_part_configuration", rebuild_ok=rebuilt, sketch_count=len(records),
+                   fully_defined_count=sum(r["constrained_status"] == 3 for r in records),
+                   under_defined=[r["name"] for r in records if r["constrained_status"] == 2],
+                   generated_profiles=[r["name"] for r in records if r["role"] in {"wizard_profile", "thread_profile"}],
+                   sketch_issues=[{k: r.get(k) for k in fields} for r in records if r["reasons"]])
+    return quality
+
+
+class ModelQualityError(RuntimeError):
+    """The unsaved model needs attention. Preserve details for the caller."""
+    def __init__(self, report):
+        self.report = report
+        issues = [r["name"] + " (" + ", ".join(r["reasons"]) + ")" for r in report["sketch_issues"]]
+        issues.extend(r["name"] + " (" + str(r["error_code"]) + ")" for r in report["feature_issues"])
+        super().__init__("建模验收未通过，保留文档，请检查 " + "、".join(issues + report["errors"]))
+
+
+def require_model_quality(model):
+    """Before committing a modeling change, rebuild and reject incomplete part evidence."""
+    report = audit_model(model, rebuild=True)
+    if report["status"] == "review_required":
+        raise ModelQualityError(report)
+    return report
+
+
+def attach_model_audit(model, result, *, rebuild=True):
+    """Attach whole-part evidence without masking a previous operation failure."""
+    audit = result["model_audit"] = audit_model(model, rebuild=rebuild)
+    if audit["status"] == "review_required":
+        if result.get("status") not in {"blocked", "fail", "failed", "error"}:
+            result["status"] = "review_required"
+        result.update(manual_review_required=True, retryable=False)
+        result.setdefault("message", "检查 model_audit 中的草图及特征问题。保留现场，修复后再保存。")
+    return result

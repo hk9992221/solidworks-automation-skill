@@ -37,7 +37,19 @@ public static class NativeWireTools {
  static object ComponentRow(IComponent2 c){return new{name=c.Name2,path=c.GetPathName(),suppression=c.GetSuppression(),fixed_component=c.IsFixed(),transform=(double[])c.Transform2.ArrayData};}
  static object Document(IModelDoc2 d){return new{title=d.GetTitle(),path=d.GetPathName(),type=d.GetType()};}
  static IEnumerable<IFeature> Features(IModelDoc2 d){for(var f=(IFeature)d.FirstFeature();f!=null;f=(IFeature)f.GetNextFeature())yield return f;}
- static void Paint(IFeature f,string name,double[] rgb){f.Name=name;var faces=f.GetFaces() as object[];if(faces==null||faces.Length==0)throw new Exception("Feature has no faces: "+name);var b=(IBody2)((IFace2)faces[0]).GetBody();b.Name=name;b.MaterialPropertyValues2=new[]{rgb[0],rgb[1],rgb[2],.55,.85,.25,.25,0.0,0.0};var actual=BodyColor(b);if(actual==null||actual.Zip(rgb,(a,c)=>Math.Abs(a-c)).Max()>1.0/255+1e-9)throw new Exception("Body colour readback mismatch");}
+ static string NativeName(string name){
+  if(string.IsNullOrWhiteSpace(name))throw new Exception("Missing SOLIDWORKS native name");
+  return name;
+ }
+ static IBody2 Paint(IFeature f,double[] rgb){
+  var faces=f.GetFaces() as object[];
+  if(faces==null||faces.Length==0)throw new Exception("Feature has no faces: "+f.Name);
+  var b=(IBody2)((IFace2)faces[0]).GetBody();
+  b.MaterialPropertyValues2=new[]{rgb[0],rgb[1],rgb[2],.55,.85,.25,.25,0.0,0.0};
+  var actual=BodyColor(b);
+  if(actual==null||actual.Zip(rgb,(a,c)=>Math.Abs(a-c)).Max()>1.0/255+1e-9)throw new Exception("Body colour readback mismatch");
+  return b;
+ }
  static double Choose(int n,int k){double c=1;for(int i=1;i<=k;i++)c=c*(n+1-i)/i;return c;}
  static double[] Point(double[][] p,double t){int n=p.Length-1;var q=new double[3];for(int i=0;i<=n;i++)for(int a=0;a<3;a++)q[a]+=p[i][a]*Choose(n,i)*Math.Pow(1-t,n-i)*Math.Pow(t,i);return q;}
  static double Length(double[][] p){double len=0;var q=p[0];for(int i=1;i<=2000;i++){var r=Point(p,i/2000.0);len+=Math.Sqrt(q.Zip(r,(a,b)=>(a-b)*(a-b)).Sum());q=r;}return len;}
@@ -50,24 +62,30 @@ public static class NativeWireTools {
   if(segment==null)throw new Exception("Path creation failed: "+s.name);
   sk.Insert3DSketch(true);double measured=segment.GetLength()*1000,expected=Length(s.control_points_mm);
   if(Math.Abs(measured-expected)>Math.Max(.002,expected*.00001))throw new Exception("Path length/unit mismatch");
-  var path=(IFeature)d.FeatureByPositionReverse(0);path.Name=s.name+"_PATH";
+  var path=(IFeature)d.FeatureByPositionReverse(0);
+  if(path==null)throw new Exception("Missing sweep path sketch");
   d.ClearSelection2(true);var select=((ISelectionMgr)d.SelectionManager).CreateSelectData();select.Mark=4;
   if(!segment.Select4(false,select))throw new Exception("Path selection failed");
   var data=(ISweepFeatureData)d.FeatureManager.CreateDefinition((int)swFeatureNameID_e.swFmSweep);
   data.CircularProfile=true;data.CircularProfileDiameter=s.diameter_mm/1000;data.ThinFeature=false;data.Merge=false;data.TangentPropagation=false;data.AlignWithEndFaces=false;data.TwistControlType=0;data.PathAlignmentType=0;data.StartTangencyType=0;data.EndTangencyType=0;data.AdvancedSmoothing=false;data.MergeSmoothFaces=true;
-  var f=(IFeature)d.FeatureManager.CreateFeature(data);if(f==null)throw new Exception("Sweep creation failed: "+s.name);Paint(f,s.name,s.color);
+  var f=(IFeature)d.FeatureManager.CreateFeature(data);if(f==null)throw new Exception("Sweep creation failed: "+s.name);
+  var body=Paint(f,s.color);
   d.ClearSelection2(true);path.Select2(false,0);d.BlankSketch();d.ClearSelection2(true);
-  return new{name=s.name,feature_type=f.GetTypeName2(),path_length_mm=measured,expected_length_mm=expected,diameter_mm=s.diameter_mm};
+  return new{name=s.name,semantic_id=s.name,feature_name=NativeName(f.Name),path_name=NativeName(path.Name),
+   body_name=NativeName(body.Name),feature_type=f.GetTypeName2(),path_length_mm=measured,expected_length_mm=expected,diameter_mm=s.diameter_mm};
  }
  static object BuildBox(IModelDoc2 d,Box b){
   d.ClearSelection2(true);var plane=Features(d).First(pf=>pf.GetTypeName2()=="RefPlane");if(!plane.Select2(false,0))throw new Exception("Front plane selection failed");
   var v=b.bounds_mm;var sk=d.SketchManager;sk.InsertSketch(true);sk.AddToDB=true;
   try{sk.CreateLine(v[0]/1000,v[1]/1000,0,v[3]/1000,v[1]/1000,0);sk.CreateLine(v[3]/1000,v[1]/1000,0,v[3]/1000,v[4]/1000,0);sk.CreateLine(v[3]/1000,v[4]/1000,0,v[0]/1000,v[4]/1000,0);sk.CreateLine(v[0]/1000,v[4]/1000,0,v[0]/1000,v[1]/1000,0);}finally{sk.AddToDB=false;}
-  sk.InsertSketch(true);var profile=(IFeature)d.FeatureByPositionReverse(0);profile.Name=b.name+"_PROFILE";d.ClearSelection2(true);profile.Select2(false,0);
+  sk.InsertSketch(true);var profile=(IFeature)d.FeatureByPositionReverse(0);d.ClearSelection2(true);
+  if(profile==null||!profile.Select2(false,0))throw new Exception("Box profile selection failed");
   var f=d.FeatureManager.FeatureExtrusion3(true,false,false,0,0,(v[5]-v[2])/1000,0,false,false,false,false,0,0,false,false,false,false,false,false,true,3,v[2]/1000,false);
-  if(f==null)throw new Exception("Box extrusion failed");Paint(f,b.name,b.color);d.ClearSelection2(true);
-  var body=(IBody2)((IFace2)((object[])f.GetFaces())[0]).GetBody();if(Bounds(body).Zip(v,(a,c)=>Math.Abs(a-c)).Max()>.002)throw new Exception("Box plane/units mismatch");
-  return new{name=b.name,feature_type=f.GetTypeName2(),bounds_mm=Bounds(body)};
+  if(f==null)throw new Exception("Box extrusion failed");
+  var body=Paint(f,b.color);d.ClearSelection2(true);
+  if(Bounds(body).Zip(v,(a,c)=>Math.Abs(a-c)).Max()>.002)throw new Exception("Box plane/units mismatch");
+  return new{name=b.name,semantic_id=b.name,feature_name=NativeName(f.Name),profile_name=NativeName(profile.Name),
+   body_name=NativeName(body.Name),feature_type=f.GetTypeName2(),bounds_mm=Bounds(body)};
  }
  public static string Run(string input){
   // @brief 只有导入请求保存；未执行保存不能用 saved=false 冒充保存失败。
@@ -93,10 +111,18 @@ public static class NativeWireTools {
    int warn=0;if(!d.Extension.SaveAs(r.output_path,0,1,null,ref error,ref warn)||error!=0||!Same(d.GetPathName(),r.output_path))throw new Exception("STEP save failed: "+error);
    result["saved"]=true;result["warnings"]=warn;result["bodies"]=Bodies(d).Select(BodyRow).ToArray();
   }else if(r.action=="exclude"){
-   if(d.GetType()!=1||Features(d).Any(pf=>pf.Name==r.feature_name))throw new Exception("Invalid exclusion target");var all=Bodies(d);var selected=r.body_names.Select(n=>all.Single(b=>b.Name==n)).ToArray();if(selected.Length>=all.Length)throw new Exception("Cannot exclude every body");
+   bool rename=!string.IsNullOrWhiteSpace(r.feature_name);
+   if(d.GetType()!=1||(rename&&Features(d).Any(pf=>pf.Name==r.feature_name)))throw new Exception("Invalid exclusion target");
+   var all=Bodies(d);var selected=r.body_names.Select(n=>all.Single(b=>b.Name==n)).ToArray();if(selected.Length>=all.Length)throw new Exception("Cannot exclude every body");
+   var excluded=selected.Select(b=>b.Name).ToArray();
    d.ClearSelection2(true);foreach(var b in selected)if(!b.Select2(true,null))throw new Exception("Body selection failed");
-   var f=(IFeature)d.FeatureManager.InsertDeleteBody2(false);if(f==null)throw new Exception("Body exclusion failed");f.Name=r.feature_name;d.ClearSelection2(true);d.ForceRebuild3(false);
-   if(Bodies(d).Length!=all.Length-selected.Length)throw new Exception("Body exclusion count mismatch");result["excluded"]=selected.Select(b=>b.Name).ToArray();result["bodies"]=Bodies(d).Select(BodyRow).ToArray();
+   var f=(IFeature)d.FeatureManager.InsertDeleteBody2(false);if(f==null)throw new Exception("Body exclusion failed");
+   if(rename)f.Name=r.feature_name;
+   d.ClearSelection2(true);if(!d.ForceRebuild3(false))throw new Exception("Body exclusion rebuild failed");
+   var actualName=NativeName(f.Name);
+   if(rename&&actualName!=r.feature_name)throw new Exception("Body exclusion feature name mismatch");
+   if(Bodies(d).Length!=all.Length-selected.Length)throw new Exception("Body exclusion count mismatch");
+   result["feature_name"]=actualName;result["excluded"]=excluded;result["bodies"]=Bodies(d).Select(BodyRow).ToArray();
   }else if(r.action=="replace"){
    if(d.GetType()!=2)throw new Exception("Assembly required");var before=Components(d);var old=before.Single(c=>c.Name2==r.component_name);if(!old.IsFixed())throw new Exception("Only fixed components supported");var matrix=(double[])old.Transform2.ArrayData;string oldPath=old.GetPathName();
    if(before.Count(c=>Same(c.GetPathName(),oldPath))!=1||before.Any(c=>Same(c.GetPathName(),r.replacement_path)))throw new Exception("Unique source and new replacement required");
