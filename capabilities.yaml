@@ -317,6 +317,16 @@
       "allowed_modes": ["interactive", "reviewed"]
     },
     {
+      "id": "quick_plate",
+      "label": "新建矩形板、成组通孔与攻丝孔",
+      "level": "pilot",
+      "backends": ["solidworks-com"],
+      "verified_versions": [],
+      "dependencies": ["SolidWorks", "pywin32"],
+      "limitations": ["仅新建单实体矩形板，按直径合并圆形通孔，最多一组同规格公制粗牙攻丝孔。攻丝需本机向导孔库，实体牙型还需 Metric Tap。自动底孔深度只供建模。通过终检后保存为新文件并关闭。"],
+      "allowed_modes": ["interactive", "reviewed"]
+    },
+    {
       "id": "native_iso_hole_wizard",
       "label": "原生多标准异型孔向导",
       "level": "pilot",

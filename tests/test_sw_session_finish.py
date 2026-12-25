@@ -257,3 +257,21 @@ def test_empty_instance_exits_only_when_started_by_this_session(cad, owned):
     with cad.session:
         cad.session.finish_part(cad.model, cad.target)
     assert not cad.docs and (("exit", 123) in cad.events) is owned
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_verify_geometry_reuses_one_audit_and_runs_before_writing(cad, fail):
+    def verify(report):
+        assert report["status"] == "pass"
+        cad.events.append(("verify", True))
+        if fail:
+            raise RuntimeError("bad dimensions")
+
+    if fail:
+        with pytest.raises(RuntimeError, match="bad dimensions"):
+            cad.session.finish_part(cad.model, cad.target, verify=verify)
+        assert not cad.target.exists() and cad.docs == [cad.model]
+    else:
+        cad.session.finish_part(cad.model, cad.target, verify=verify)
+        assert cad.target.is_file() and not cad.docs
+    assert [key for key, _ in cad.events] == ["rebuild", "quality", "verify"] + ([] if fail else ["save", "clear", "close"])

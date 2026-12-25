@@ -39,6 +39,8 @@ _CONCEPTS: tuple[tuple[str, ...], ...] = (
     # 文档与文件
     ("新建文档", "新建零件", "新建装配", "新建工程图", "新建", "new document", "new part", "new assembly", "new drawing"),
     ("基础零件", "圆柱", "立方体", "方块", "basic part", "cylinder"),
+    ("矩形板", "方板", "安装板", "板子", "板件", "plate"),
+    ("四角孔", "四角通孔", "corner holes", "corner through holes"),
     ("打开文件", "打开文档", "打开", "open document", "open file"),
     ("保存文件", "保存文档", "保存", "另存为", "save document", "save as", "save"),
     ("关闭文档", "关闭", "close document", "close"),
@@ -141,6 +143,7 @@ _OBJECTS = (
 _GENERIC_ACTION_GROUPS = frozenset({
     "打开文件", "保存文件", "关闭文档", "新建文档", "预览",
 })
+_EXISTING_PART = ("现有", "已有", "当前", "活动零件", "已打开", "existing", "current", "active part")
 
 
 def _normalize(value: str) -> str:
@@ -212,6 +215,9 @@ class ToolCatalog:
         groups = [group for group in _CONCEPTS if any(_contains(q, term) for term in group)]
         if not any(_contains(q, term) for term in _OBJECTS):
             groups = [group for group in groups if group[0] not in _GENERIC_ACTION_GROUPS]
+        # 在已有板件上加孔时，板件是操作对象，不能让新建板件排在孔向导之前。
+        if any(_contains(q, term) for term in _EXISTING_PART):
+            groups = [group for group in groups if group[0] not in {"矩形板", "四角孔"}]
         words = {w for w in _WORDS.findall(q) if len(w) >= 2}
         # 产品名出现在大多数工具名中，不应让它压过已识别的具体操作概念。
         if groups:

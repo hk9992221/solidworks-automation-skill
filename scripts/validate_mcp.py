@@ -54,6 +54,7 @@ REQUIRED_TOOLS = {
     "solidworks_connect",
     "solidworks_new_document",
     "solidworks_create_basic_part",
+    "solidworks_create_plate",
     "solidworks_open_document",
     # 建模工具：这些是机械工程师实际画零件用的入口，回归保护必须覆盖。
     "solidworks_sketch_and_extrude",

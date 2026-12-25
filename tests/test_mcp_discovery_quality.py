@@ -93,6 +93,28 @@ def test_search_results_carry_effect_from_policy(tmp_path):
     assert write["effect"] == policy.Effect.WRITE.value
 
 
+@pytest.mark.parametrize("query", [
+    "板子 四角通孔 中心螺纹孔",
+    "建模一个40*40mm的5mm厚的板子，四角有四个半径2mm的通孔，圆心距离边缘5mm，板子中心有一个M4的3mm深的螺纹孔",
+    "rectangular plate with corner holes and a tapped hole",
+])
+def test_new_plate_is_one_discoverable_write_without_existing_document(tmp_path, query):
+    import server
+
+    gate = ToolGate(server._gate._manager, mode="search", approval_mode="server",
+                    ledger=ApprovalLedger(tmp_path / "plate"))
+    first = gate.search(query, 1)[0]
+    assert first["name"] == "solidworks_create_plate"
+    tool = gate.describe(first["name"])
+    assert tool["effect"] == policy.Effect.WRITE.value and tool["approval_required"]
+    assert tool["available"] and not tool.get("document_target_required")
+
+
+@pytest.mark.parametrize("query", ["在已有板子上添加 M4 螺纹孔", "add tapped hole to existing plate"])
+def test_existing_plate_keeps_hole_wizard_first(tmp_path, query):
+    assert _gate(tmp_path, "search").search(query, 1)[0]["name"] == "solidworks_create_hole_wizard"
+
+
 @pytest.mark.parametrize("query", ["SolidWorks 版本号是多少", "SolidWorks version"])
 def test_version_query_finds_connection_tool_first(tmp_path, query):
     catalog = _gate(tmp_path, "search").catalog()

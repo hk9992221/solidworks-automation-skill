@@ -1,5 +1,7 @@
 # SolidWorks Automation Skill
 
+[一次建好带孔板件](references/quick-plate.md) · 用 `solidworks_create_plate` 一次提交板厚、通孔与攻丝参数。检查通过后保存并关闭新零件。
+
 > **hk9992221 的参数化建模 Fork** · [安装、异型孔示例、SW2024 实测与复验方法](references/native-parametric-modeling.md)
 >
 > 普通开孔保留原生名称，默认检查尺寸驱动和完全定义状态。支持原生多标准异型孔向导和[双面多段高级孔](references/advanced-hole.md)试用接口，也可按设计规格创建规则孔阵列。可选 GB、ISO、DIN、JIS、ANSI 公制和 KS 的部分孔型。直攻丝默认使用原生装饰螺纹线。交互任务开始时询问一次，要求切出实体牙型时传 `thread_representation="modeled"`。脚本从旧版升级后如需保留实体牙型，必须显式传参。请从本仓库源码安装。下方上游发行包、徽章及历史真机记录均未覆盖本次修改。
@@ -244,7 +246,7 @@ Artifacts + Evidence
 
 近期原生 SolidWorks 回归以 **2026 SP1.1** 为基线，部分能力另有 **2024** 真机记录。以 [能力清单](capabilities.yaml) 中对应能力的 `verified_versions`、等级和限制为准；未列出的版本需单独验证。环境诊断只检查安装和运行条件，工程功能按实际任务验收。
 
-**完整模式暴露 74 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
+**完整模式暴露 75 个命名工具；默认发现模式只暴露 3 个检索入口**（`sw_search_tools` /
 `sw_describe_tool` / `sw_call_tool`）。原有命名工具保持兼容；发现模式
 按需检索；写操作经过策略检查，审批行为与信任边界取决于配置。模式切换、审批与回滚见
 [`mcp-server/README.md`](mcp-server/README.md)。

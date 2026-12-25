@@ -112,9 +112,10 @@ class SolidWorksSession:
                 # 依赖文档可能已被 SolidWorks 卸载；禁止重用陈旧标题。
                 pass
 
-    def finish_part(self, model, file_path=None):
+    def finish_part(self, model, file_path=None, *, verify=None):
         """Rebuild, persist and unload one owned part. Call only after design checks passed.
 
+        Optional verify(audit) reads final geometry after the rebuild and raises on mismatch.
         Supply a new .SLDPRT path for a new part. When editing a part opened by
         this session, omit file_path to save in place. Never close a pre-opened
         document, an ambiguous target or a part with pending changes.
@@ -149,7 +150,7 @@ class SolidWorksSession:
                             or os.path.expandvars(str(target)) != str(target)):
                 raise RuntimeError("保存路径已存在或改变，未覆盖")
 
-        if not self._save_checked(model, str(target) if save_as else None, before_write):
+        if not self._save_checked(model, str(target) if save_as else None, before_write, verify=verify):
             raise RuntimeError("零件保存失败，未关闭")
         check_active()
         title = self._safe_close_title(model)
@@ -232,14 +233,16 @@ class SolidWorksSession:
             raise RuntimeError("当前没有可保存的活动文档")
         return self._save_checked(model, file_path)
 
-    def _save_checked(self, model, file_path, before_write=None):
+    def _save_checked(self, model, file_path, before_write=None, *, verify=None):
         """Run one part audit, then revalidate any finish_part constraints before writing."""
         if get_com_member(model, "GetType") == 1:
             if __package__:
                 from .sw_sketch_quality import require_model_quality
             else:
                 from sw_sketch_quality import require_model_quality
-            require_model_quality(model)
+            report = require_model_quality(model)
+            if verify is not None:
+                verify(report)
         if before_write is not None:
             before_write()
         saved = _save_after_audit(model, file_path=file_path)

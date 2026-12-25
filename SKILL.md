@@ -1,16 +1,41 @@
 ---
 name: solidworks-automation
-description: "SolidWorks CAD 自动化技能，优先覆盖经验证的零件、孔槽、装配、工程图、导出和交付复核；所有能力等级以 capabilities.yaml 为准，未验证能力必须走人工复核。"
+description: "SolidWorks 建模和工程图。简单零件先理解完整需求，一次写好代码调用 MCP，整件终检后交付。所有能力等级以 capabilities.yaml 为准，未验证能力必须走人工复核。"
 metadata: { "openclaw": { "homepage": "https://github.com/hk9992221/solidworks-automation-skill", "os": ["win32"], "requires": { "anyBins": ["python", "py"] } } }
 ---
 
 # SolidWorks 自动化技能
 
+## 简单零件优先一次完成
+
+用户给出尺寸、要求用 MCP 建一个零件时，先在内部读完整个需求，确定单位、基准、孔位、孔径、深度、螺纹和交付路径。把半径换成直径，区分螺纹深度与底孔深度。只把影响结果的缺项和本轮尚未确认的螺纹选择合并问一次。参数齐全就执行，不逐步展示计划、请求许可或等待每道工序的确认。尊重客户端已有的审批和文档保护。
+
+- **先选整件工具。** 新建矩形板，可带四角孔、任意位置圆形通孔和一组同规格公制粗牙攻丝孔，直接用 `solidworks_create_plate`。已知本版参数时，发现模式直接 `sw_call_tool` 一次，完整模式直接调用同名工具。不要另行新建、拉伸、逐孔切削、保存或关闭。普通箱体或圆柱也优先现成整件工具。
+- **需要计算或组合操作时，一次写完脚本并运行一次。** 可按下例从本地仓库调用 MCP。先确定完整参数和顺序，让代码检查每步返回值并连续执行，不把中间结果交回对话逐个判断。其他简单零件可在同一会话组合已有工具。未指定输出路径时使用项目输出目录下不重名的新文件。脚本沿用当前环境的审批配置；需要已配置客户端、远程服务器或交互审批时直接用该客户端，不能切换权限。
+- **只验收一遍。** 正常连接且能力已知时省去单独的自检、路由、API 查询、计划文件、阶段编排、逐步截图和重复读尺寸。保留原生名称、驱动尺寸和完全定义。成功结果已含整件终检、几何和保存证据时直接报告文件、关键尺寸与假设，不再打开、重建或另跑复核。用户要求预览、工程图、制造审查、额外格式或保留文档打开时，选能交付这些内容的流程。失败、审批、欠定义或证据不足就停止，保留现场，定位具体问题，禁止整段盲目重跑。
+
+例如 40×40×5 mm，四角 R2 通孔，圆心距相邻两边 5 mm，中心 M4 螺纹深 3 mm。已选择默认装饰螺纹时，在仓库根目录用项目 Python 执行以下代码。已有客户端时直接提交其中的参数即可。
+
+```python
+from pathlib import Path
+from scripts.sw_mcp_job import run_job
+
+params = dict(width_mm=40, height_mm=40, thickness_mm=5,
+              corner_holes=dict(diameter_mm=4, edge_distance_mm=5),
+              tap=dict(size="M4", thread_depth_mm=3),
+              output_path=str(Path("output/plate_40x40x5.SLDPRT").resolve()))
+print(run_job([{"name": "solidworks_create_plate", "params": params}]))
+```
+
+盲攻丝未指定底孔时，快速板件默认按有效螺纹深度加一个螺距建模，本例为 3.7 mm，回报时说明此假设。制造任务应先明确底孔、钻尖和退刀余量。板底不得打穿。详见[支持范围与示例](references/quick-plate.md)。
+
+以上适用于简单零件，优先于后文的一般流程。已有零件修改、装配、多工序工程图、复杂造型和故障排查按需使用后面的专门流程。
+
 ## 每次建模和修改都要执行
 
 1. 默认保留 SolidWorks 自动生成的名称，使用回读的真实名称或持久引用进行后续操作。业务标签留在脚本和报告中。
 2. 优先一次只打开、修改一个独立零件。完成一件就重建、检查、保存、关闭该零件，确认已卸载再处理下一件。不要为批量改件一直挂着总装。
-3. 创建或修改后检查整个零件当前配置的草图和特征。即使重建成功也可能欠定义。发现问题先停止自动保存、关闭和批量循环，保留现场并报告具体对象。不得跳过检查或用批量固定掩盖问题。
+3. 每个零件本轮修改完成时检查一次当前配置的草图和特征。优先复用保存前的整件检查结果。即使重建成功也可能欠定义。发现问题先停止自动保存、关闭和批量循环，保留现场并报告具体对象。不得跳过检查或用批量固定掩盖问题。
 
 ### 涉及螺纹时先确认
 
@@ -35,7 +60,7 @@ metadata: { "openclaw": { "homepage": "https://github.com/hk9992221/solidworks-a
 
 ### 入口自检
 
-所有代理在执行 SolidWorks 自动化前，先运行技能自检：
+首次配置、环境改变或连接失败时运行入口自检。已连接的简单建模任务免去此步。
 
 ```bash
 python SKILL_DIR/scripts/sw_preflight.py
@@ -122,7 +147,7 @@ with SolidWorksSession(version=2026, max_documents=1) as session:
 
 ### 原生特征与可编辑草图
 
-执行前阅读 [参数化建模约定](references/native-parametric-modeling.md)。
+需要补充参数化细节时阅读 [参数化建模约定](references/native-parametric-modeling.md)。
 
 - 默认沿用 SolidWorks 给草图、拉伸、切除、孔、阵列、螺纹、基准、实体、配合和运动算例分配的名称，禁止为便于检索而写入业务名或 MCP 前缀。已有名称也原样保留。确需业务标签时使用返回证据中的 `semantic_id` 或脚本映射。后续编辑、阵列和工程图使用实际回读的名称。用户明确要求重命名时才开启普通孔工具的 `rename_features`。
 - 先确定基准、边距、孔距和应随尺寸变化的几何关系。坐标仅用于初始放置，优先用驱动尺寸及重合、同心、水平、垂直、对称等关系表达设计意图。只有用户明确要求草稿时才可关闭 `fully_define`。未通过检查时保留现场并报告，不得关闭检查后重试。
@@ -138,6 +163,7 @@ with SolidWorksSession(version=2026, max_documents=1) as session:
 
 | 需求 | 脚本 | 参考文档 |
 |---|---|---|
+| 新建矩形板、四角通孔和攻丝孔 | `solidworks_create_plate` | [快速板件](references/quick-plate.md) |
 | 入口自检与依赖补齐 | `scripts/sw_preflight.py` | `references/troubleshooting.md` |
 | 无 CAD 开放格式写入 | `scripts/headless_cad_writer.py`、`scripts/cad_studio.py write-open-format` | `capabilities.yaml`、公共 CAD Core Schema |
 | 高级能力/类型库探测 | `scripts/sw_capability_probe.py` | `references/complex-mechanical-routing.md` |
@@ -194,10 +220,12 @@ from sw_connect import connect_solidworks, mm, deg, new_document
 ```
 
 4. 执行后检查返回对象是否为 `None`、保存/导出是否成功、输出文件是否落盘。
-5. 生成或修改模型后必须做结果自审查，但按检查点控制预览次数：首次生成、每 3–5 个特征或每批参数修改、失败排查时、以及最终交付前各导出一次等轴测预览图（必要时加前/俯/右视图），并逐张目视检查。检查点之间不要为每条特征重复导出或重复读取预览图；最终交付前至少完整复核一次。通过 `cadstudio_read_artifact` 内联读取默认按长边 1024 像素缩放，核对细部或尺寸标注时才传 `full_size=True`。
+5. 简单件复用整件工具的终检。复杂模型按检查点控制预览次数：首次生成、每 3–5 个特征或每批参数修改、失败排查时、以及最终交付前各导出一次等轴测预览图（必要时加前/俯/右视图），并逐张目视检查。检查点之间不要为每条特征重复导出或重复读取预览图；最终交付前至少完整复核一次。通过 `cadstudio_read_artifact` 内联读取默认按长边 1024 像素缩放，核对细部或尺寸标注时才传 `full_size=True`。
 6. 如果需要更完整的 OpenClaw 工作流、提示词示例和排障建议，再读取 `references/openclaw.md`。
 
 ## 使用流程
+
+下列流程用于复杂任务和需要额外验证的交付。符合开头简单零件条件时，完成整件调用后即可结束。
 
 1. 先根据原子操作运行 `backend_router.py`，再结合 `preferredBackend`、`requiredOutputs`、`nativeFormatRequired` 和 `fallbackPolicy` 判定后端；不要先假定 Python、C# 或 SolidWorks 必然可用。普通任务优先 Automation 等价接口，明确要求仅非托管 C++ 支持的原始 `I*` 指针语义时才升级到原生 C++。
    事件订阅、PropertyManagerPage、TaskPane 或长期驻留 UI 走 `solidworks_addin_ui_events` 路由，优先 C# Add-in；必须检查 HKLM 注册、64 位 TLB 注册和 `host-status.json`，不能只凭 `LoadAddIn=0` 宣称成功。SW2026 的 PMP Handler 必须公开、COM 可见并提供 `IDispatch` class interface。
@@ -205,7 +233,7 @@ from sw_connect import connect_solidworks, mm, deg, new_document
 3. 不需要原生格式或允许开放格式回退时，运行 `python scripts/cad_studio.py write-open-format --input model.cadstudio.json --out-dir output`。
 4. 需要制造性快速复核时，运行 `python scripts/cad_studio.py check-dfm --input model.cadstudio.json --output output/dfm_report.json --process machining`；支持 `--profile supplier.json` 和 `--brep-evidence brep.json`。报告缺少材料、壁厚、K 因子、割缝、成型空间或要求的 B-Rep 证据时返回 `blocked`，规则通过也必须人工复核。
 5. 原生 SolidWorks 路线优先用 `SolidWorksSession()` 管理连接、打开、新建、保存、导出；需要底层控制时再组合 `sw_connect.py`、`sw_part.py` 等函数。
-6. 当用户需求偏自然语言、参数不完整或需要“行业知识库 + 提示词模板 + 参数化设计计划”时，先读取 `subskills/solidworks-vibecad/SKILL.md`，生成 `design_plan.json` 和执行摘要。
+6. 当用户需求需要方案设计、参数不完整或需要“行业知识库 + 提示词模板 + 参数化设计计划”时，先读取 `subskills/solidworks-vibecad/SKILL.md`，生成 `design_plan.json` 和执行摘要。
 7. 圆角/倒角很多的 CNC 件、安装座、连接块、支架，先读取 `subskills/solidworks-fillet-chamfer-cnc/SKILL.md`，按“基础体 -> 外轮廓圆角/倒角 -> 孔槽切除 -> 孔口倒角 -> 审查”的稳定顺序执行。
 8. 螺纹孔按[螺纹选择规则](#涉及螺纹时先确认)执行。默认核对原生装饰螺纹线、孔位、底径、规格和深度。实体模式按孔位切出 `SweepThread`，核对螺距、旋向、长度、切削体积和牙面。保存重开后复验。独立样件用[螺纹孔模板](subskills/solidworks-threaded-holes/SKILL.md)。两个孔向导工具的实体模式限指定公制粗牙右旋内螺纹，不支持外螺纹和锥管攻丝。
 
@@ -219,7 +247,7 @@ from sw_connect import connect_solidworks, mm, deg, new_document
 14. 使用 `sw_review.py` 导出预览图并自审查；如果有 GUI/桌面截图能力，打开 SolidWorks 视图截图复核。
 15. 遇到钣金、焊件、复杂曲面、模具、Routing、Simulation/FEA、复杂 Motion 或配置族任务，先运行 `sw_capability_probe.py` 并读取 `references/complex-mechanical-routing.md`；Routing 使用 `routing-preflight/check-routing`，FEA 使用 `fea-preflight/prepare-fea/run-fea/run-fea-convergence`，复杂曲面使用 `review-advanced-geometry/create-ocp-loft/create-ocp-surface`。FEA 和高级曲面求解通过仍为 `review_required`。
 16. 需要企业/项目机械知识时读取 `references/enterprise-agent-rag.md`；默认只用本地知识，云 RAG 必须显式启用、声明 `external_network` 并完成人工审批。
-17. 当一个需求同时跨越零件、孔槽/圆角、装配 Mate、Motion、工程图/BOM 和多格式交付中的两个以上工程域时，调用 `apps/desktop/cad_workbench/engineering_orchestrator.py` 生成阶段 DAG。必须按依赖串行执行关键 CAD 写操作，每阶段独立保存产物和验收证据；局部修改只重规划受影响阶段及其后继，禁止把整项工程塞进一条超长 Prompt 后一次性宣称完成。
+17. 单个零件的孔、槽、圆角均属于该零件的建模工作。当一个需求同时跨越零件、装配 Mate、Motion、工程图/BOM 和多格式交付中的两个以上工程域时，调用 `apps/desktop/cad_workbench/engineering_orchestrator.py` 生成阶段 DAG。必须按依赖串行执行关键 CAD 写操作，每阶段独立保存产物和验收证据；局部修改只重规划受影响阶段及其后继，禁止把整项工程塞进一条超长 Prompt 后一次性宣称完成。
 18. 多零件工程按以下规则逐件完成。优先就地改驱动尺寸，保留草图、特征依赖、装配配合和外部参考。仅当拓扑或引用确实损坏时才局部重建。
 
 ### 逐件修改和释放内存
@@ -276,7 +304,7 @@ from sw_connect import connect_solidworks, mm, deg, new_document
 1. 读取 `mcp-server/README.md`。
 2. 若用户要求自动配置 MCP，优先运行多客户端注册器：`powershell -ExecutionPolicy Bypass -File mcp-server/register_all_ai_mcp.ps1 -InstallDependencies`；它会尝试注册 Codex、Claude Code、Claude Desktop、Cursor、Windsurf。
 3. 使用本地 `stdio` MCP server：`python mcp-server/server.py`；默认是发现模式（`SW_MCP_DISCOVERY=search`），只暴露 `sw_search_tools` / `sw_describe_tool` / `sw_call_tool`。需要全部命名工具时设 `SW_MCP_DISCOVERY=full`。
-4. 发现模式按「检索 → 读 Schema → 执行」使用：先 `sw_search_tools` 用中英文说法找候选，再 `sw_describe_tool` 确认参数，最后 `sw_call_tool`。不要凭猜测直接调用工具名。
+4. 工具和参数已知时直接执行。首次使用未知工具或版本不符时，先 `sw_search_tools` 用中英文说法找候选，再 `sw_describe_tool` 确认参数，最后 `sw_call_tool`。不要凭猜测直接调用工具名。
 5. 默认发现模式信任客户端已经取得当前任务的授权；在用户授权范围内执行建模，不要逐项
    要求额外批准。涉及用户未授权的覆盖、关闭或其他高风险操作时仍须取得明确授权。
    可为已保存文档的活动文档写操作提供 `document_target`（绝对 `path` 和 SolidWorks
@@ -333,17 +361,17 @@ assert result.ok, result.issues
 
 查证默认可访问 SolidWorks 官方文档，官网直读失败且没有缓存时使用匿名 Parallel 备用查询；仅发送公开版本、接口、成员及官方链接。`--offline` 或 `SW_API_LOOKUP_NETWORK=off` 禁止本工具联网，`--no-parallel` 或 `SW_API_LOOKUP_PARALLEL=off` 单独关闭 Parallel。离线可用本机帮助及上次获取的缓存，须留意版本证据和获取时间。文档不足时可在客户端允许的范围内使用其自带搜索，仅搜索公开 API 标识；客户端自己的联网权限由客户端控制。接口声明、官方说明和真机行为分别判断，缺少目标版本或运行验证时不得声称已验证兼容。
 
-自然语言任务未指明 API 时，先运行 `python SKILL_DIR/scripts/sw_api_lookup.py --task "任务描述"` 自动查证常见候选；候选不是强制方案。无候选或规划中确定其他 API 时，先从现有封装确定接口与成员，再逐项查询对应版本，不要把任务全文发给第三方服务。
+需要未封装的接口且未指明 API 时，先运行 `python SKILL_DIR/scripts/sw_api_lookup.py --task "任务描述"` 自动查证常见候选；候选不是强制方案。无候选或规划中确定其他 API 时，先从现有封装确定接口与成员，再逐项查询对应版本，不要把任务全文发给第三方服务。
 
 ## 结果自审查
 
-每次生成、修改、导入或导出 CAD 后都要做自审查，除非用户明确说不需要：
+已通过整件工具的草图、特征、几何与保存检查的简单件，直接采用返回证据。复杂任务、外观敏感或明确需要图像审查的交付执行以下流程。
 
 1. 检查 COM 返回值、特征对象、保存/导出返回值和输出文件大小。
 2. 调用 `model.ForceRebuild3(False)`、`model.ViewZoomtofit2()` 刷新模型。
 3. 用 `scripts/sw_review.py` 的 `run_review()` 导出 `isometric/front/top/right` 预览图并写入 `*_review_report.json`。
 4. 读取报告里的 `evaluation.status`、`evaluation.issues`、`checks` 和预览图；通过截图或导出的 BMP 检查：主体是否存在、比例/方位是否合理、关键部件是否缺失、是否明显重叠或悬空、文件名和输出路径是否正确。
-5. 若发现问题，先修脚本并重新生成，再汇报；不要只报告“保存成功”。
+5. 发现问题先核对文档状态，修复后复验。避免在已有部分成果的文档中重复创建特征。
 
 示例：
 

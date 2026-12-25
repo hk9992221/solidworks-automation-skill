@@ -1229,6 +1229,42 @@ _HoleNumber = Annotated[FiniteFloat, Field(strict=True)]
 _HoleVector = tuple[_HoleNumber, _HoleNumber, _HoleNumber]
 
 
+_PlateLength = Annotated[FiniteFloat, Field(strict=True, gt=0, le=5000)]
+_PlateCenters = Annotated[list[tuple[_HoleNumber, _HoleNumber]], Field(min_length=1, max_length=100)]
+
+
+class PlateCornersInput(BaseInput):
+    diameter_mm: _PlateLength
+    edge_distance_mm: _PlateLength = Field(description="Center to each adjacent edge, not material remaining.")
+
+
+class PlateThroughInput(BaseInput):
+    diameter_mm: _PlateLength
+    centers_mm: _PlateCenters
+
+
+class PlateTapInput(BaseInput):
+    size: str = Field(min_length=1, max_length=24, description="Coarse metric tap, e.g. M4. Exact catalog key.")
+    standard: HoleStandard = "ISO"
+    centers_mm: Optional[_PlateCenters] = Field(default=None, description="Omit for a single central tap.")
+    thread_depth_mm: Optional[_PlateLength] = Field(default=None, description="Omit for through all.")
+    drill_depth_mm: Optional[_PlateLength] = Field(
+        default=None, description="Blind pilot cylinder, excluding drill point. Default thread depth + one pitch (modeling allowance only).")
+    thread_representation: ThreadRepresentation = Field(
+        default="cosmetic", description="Ask once if unspecified. cosmetic = annotation, modeled = actual cut.")
+
+
+class SolidWorksPlateInput(BaseInput):
+    width_mm: _PlateLength
+    height_mm: _PlateLength
+    thickness_mm: _PlateLength
+    corner_holes: Optional[PlateCornersInput] = None
+    through_holes: list[PlateThroughInput] = Field(default_factory=list, max_length=100)
+    tap: Optional[PlateTapInput] = None
+    output_path: str = Field(min_length=1, description="New absolute .SLDPRT path. The new part is saved and closed after validation.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+
 class AdvancedHoleElementInput(BaseInput):
     """One metric Advanced Hole element, ordered from the outer face inward."""
 
@@ -2361,6 +2397,26 @@ def solidworks_new_document(params: SolidWorksNewDocumentInput) -> str:
 
 
 @mcp.tool(
+    name="solidworks_create_plate",
+    title="Build and save a drilled rectangular plate in one call",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_create_plate(params: SolidWorksPlateInput) -> str:
+    """一次建好矩形板、四角通孔和中心螺纹孔。Rectangular plate with optional corner holes and tapped hole.
+
+    Prefer this single call for a new plate. Absolute XY from lower-left, top at Z=thickness.
+    Collect all inputs first. Ask once about threads unless already specified. Pass diameter, not radius.
+    Groups equal through holes into one sketch and cut. One final part audit, verifies geometry,
+    saves to a new SLDPRT and closes only this part. Never replay a partial build.
+    """
+    def op():
+        from scripts.sw_plate import create_plate
+        return create_plate(check_host=_host_version_blocked, **params.model_dump(exclude={"response_format"}))
+
+    return _run_locked(op, params.response_format)
+
+
+@mcp.tool(
     name="solidworks_create_basic_part",
     title="Create Basic SolidWorks Part",
     annotations={
@@ -3083,6 +3139,7 @@ def design_spec_validate(params: DesignSpecValidateInput) -> str:
     Returns every problem at once (not just the first) plus manufacturing warnings such as
     a fillet radius exceeding half the plate thickness.
     """
+    from scripts.design_spec import load_design_spec
     result = load_design_spec(params.spec_path)
     return _result(result, params.response_format)
 
